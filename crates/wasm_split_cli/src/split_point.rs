@@ -595,6 +595,7 @@ pub fn compute_split_modules(
     dep_graph: &DepGraph,
     split_points: Vec<SplitPoint>,
     cost_model: &CostModel,
+    canary_export_name: String,
 ) -> Result<SplitProgramInfo> {
     let split_span = perf_span!("compute splits", module_count = field::Empty);
     let _perf_span = split_span.enter();
@@ -784,7 +785,12 @@ pub fn compute_split_modules(
     }
     perf_span.exit();
 
-    program_info.canary_export_name = if module.options.debug_assertions {
+    program_info.canary_export_name = canary_export_name;
+    Ok(program_info)
+}
+
+pub fn canary_export_name(module: &InputModule) -> String {
+    if module.options.debug_assertions {
         // This exact implementation can differ between different compilations of the CLI, specifically
         // between rust versions. That is fine and intended.
         let perf_span = perf_span!("canary fingerprint");
@@ -798,8 +804,7 @@ pub fn compute_split_modules(
     } else {
         // should never land in the output
         "[canary disabled]".to_string()
-    };
-    Ok(program_info)
+    }
 }
 
 fn module_defines_anything(

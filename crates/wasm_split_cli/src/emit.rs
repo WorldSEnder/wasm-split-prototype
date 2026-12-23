@@ -1371,7 +1371,7 @@ impl wasm_encoder::reencode::Reencode for FuncReencoder<'_> {
 pub fn emit_modules<'info, M: Send>(
     program_info: &'info SplitProgramInfo,
     emit_state: &EmitState,
-    emit_fn: impl Fn(usize, &'info SplitModuleIdentifier, Vec<u8>) -> M + Sync,
+    emit_fn: impl Fn(usize, &'info SplitModuleIdentifier, Vec<u8>) -> Result<M> + Sync,
 ) -> Result<Vec<M>> {
     use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
     let emit_span = tracing::span::Span::current();
@@ -1400,7 +1400,7 @@ pub fn emit_modules<'info, M: Send>(
 
             let data = emit_state.output_module.finish();
             emit_span.record("data_size", data.len());
-            Ok(Some(emit_fn(output_module_index, identifier, data)))
+            emit_fn(output_module_index, identifier, data).map(Some)
         })
         .filter_map(|maybe_empty| maybe_empty.transpose())
         .collect::<Result<_>>()?;

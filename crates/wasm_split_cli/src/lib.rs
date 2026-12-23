@@ -71,7 +71,11 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
     // (2) dependency analysis and decide on splits
     let deps_span = perf_span!("dependency-analysis");
     let deps_span = deps_span.enter();
-    let deps = dep_graph::get_dependencies(&module)?;
+    let (deps, canary_export_name) = rayon::join(
+        instrument_once(|| dep_graph::get_dependencies(&module)),
+        instrument_once(|| split_point::canary_export_name(&module)),
+    );
+    let deps = deps?;
     let split_points = split_point::get_split_points(&module)?;
     let default_cost_model;
     let cost_model = match &opts.cost_model {
@@ -81,8 +85,13 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
             &default_cost_model
         }
     };
-    let split_program_info =
-        split_point::compute_split_modules(&module, &deps.graph, split_points, cost_model)?;
+    let split_program_info = split_point::compute_split_modules(
+        &module,
+        &deps.graph,
+        split_points,
+        cost_model,
+        canary_export_name,
+    )?;
     deps_span.exit();
 
     if split_point::trace_enabled(opts.verbose) {
@@ -90,7 +99,8 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
             split_deps.print(format!("{:?}", name).as_str(), &module);
         }
     }
-    // (3) compute output modules and helper javascript
+    // (3) compute and write the output modules, and compute the helper javascript
+    std::fs::create_dir_all(opts.output_dir)?;
     let emit_span = perf_span!("emit");
     let emit_span = emit_span.enter();
     let link_module = opts.link_name;
@@ -112,7 +122,11 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
                         split_program_info.filestem(identifier, output_module_index) + ".wasm",
                     ),
                 };
-                (identifier, output_path, data)
+                let write_span = perf_span!("write module");
+                let _write_span = write_span.enter();
+                std::fs::write(&output_path, &data)
+                    .with_context(|| format!("Error emitting {:?}", identifier))?;
+                Ok((identifier, output_path))
             },
         )
     };
@@ -124,19 +138,14 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
     let wasm_modules = wasm_modules?;
     let js_link_module = js_link_module?;
     emit_span.exit();
-    // (4) write the output
+    // (4) write the helper javascript
     let write_span = perf_span!("write");
     let write_span = write_span.enter();
-    std::fs::create_dir_all(opts.output_dir)?;
-    let mut split_modules = vec![];
-    for (identifier, output_path, data) in wasm_modules {
-        // TODO: we could do this asynchronously
-        std::fs::write(&output_path, &data)
-            .with_context(|| format!("Error emitting {:?}", identifier))?;
-        if !matches!(identifier, SplitModuleIdentifier::Main) {
-            split_modules.push(output_path);
-        }
-    }
+    let split_modules = wasm_modules
+        .into_iter()
+        .filter(|(identifier, _)| !matches!(identifier, SplitModuleIdentifier::Main))
+        .map(|(_, output_path)| output_path)
+        .collect();
     let prefetch_map = js_link_module.emit(&opts.output_dir.join(Path::new(link_module)))?;
     write_span.exit();
 
