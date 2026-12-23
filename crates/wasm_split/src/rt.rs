@@ -121,7 +121,7 @@ impl Future for SplitLoaderFuture {
             }
             SplitLoaderFutState::Pending(ref state) => state.update(|state| match state {
                 SplitLoaderState::Done(value) => Poll::Ready(load_result(*value)),
-                SplitLoaderState::Waiting(ref mut waker) => {
+                SplitLoaderState::Waiting(waker) => {
                     *waker = cx.waker().clone();
                     Poll::Pending
                 }
