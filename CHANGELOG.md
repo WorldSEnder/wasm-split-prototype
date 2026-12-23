@@ -1,3 +1,9 @@
+## wasm-split-cli vfuture
+
+- Speed up the dependency analysis and the merging of chunks, mainly by storing the dependency
+  graph in one allocation. Splitting a module with 5 million functions takes about a third of the
+  time. The output does not change.
+
 ## wasm-split-cli v0.2.5
 
 - Add `Options::cost_model` with a bernoulli model (`--cost-model` in the cli). Shared chunks
