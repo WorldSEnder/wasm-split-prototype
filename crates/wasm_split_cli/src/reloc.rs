@@ -421,7 +421,7 @@ impl RelocInfo<'_> {
         for (section, relocs) in &self.relocs {
             trace!(%section, "Reloc section >>>>>>>>>>>>>>>>>>>>>>>>");
             for reloc in relocs {
-                struct InvalidRelocIndex; // TODO: replace with std::fmt::from_fn
+                struct InvalidRelocIndex; // TODO(MSRV): 1.93 replace with std::fmt::from_fn
                 impl std::fmt::Debug for InvalidRelocIndex {
                     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                         write!(f, "<invalid reloc index>")
@@ -691,7 +691,7 @@ impl RelocInfo<'_> {
         rt_base_address: Option<u64>,
         relocation: &RelocationEntry,
     ) -> Result<()> {
-        // TODO(MSRV): -1i32.cast_unsigned() since rust 1.87
+        // TODO(MSRV): 1.87 -1i32.cast_unsigned()
         let relocated = if relocation.index == (-1i32 as u32) {
             // We have found a relocation against a symbol that isn't in the symbol table.
             // This most likely means that we will miss out on correct relocations.

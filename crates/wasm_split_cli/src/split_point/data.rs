@@ -7,7 +7,7 @@ use wasmparser::{DataKind, DefinedDataSymbol, SegmentFlags, SymbolInfo};
 use crate::{
     dep_graph::DepNode,
     read::InputModule,
-    split_point::{SplitModuleIdentifier, MAIN_MODULE},
+    split_point::{MAIN_MODULE, SplitModuleIdentifier},
     util::wasm_data_len,
 };
 
@@ -189,8 +189,10 @@ impl DataEmitInfo {
                 })
         };
         if let Some(&unknown_active) = active_unknown_address.as_ref() {
-            warn!("Found an active data segment {unknown_active} whose base address can not be determined. \
-                Putting all active memory segments in main.");
+            warn!(
+                "Found an active data segment {unknown_active} whose base address can not be determined. \
+                Putting all active memory segments in main."
+            );
         }
         let mut per_segment = input_module
             .data_segments
@@ -302,7 +304,9 @@ impl DataEmitInfo {
                     if let SymbolInfo::Data { name, .. } =
                         input_module.reloc_info.symbols[symbol_index]
                     {
-                        trace!("undefined data symbol {name:?} in included set; references keep their linker value");
+                        trace!(
+                            "undefined data symbol {name:?} in included set; references keep their linker value"
+                        );
                     }
                     continue;
                 };
@@ -363,7 +367,7 @@ impl DataEmitInfo {
 
             let mut data_align = segment_align;
             if data_offset != 0 {
-                // TODO: .isolate_least_significant_one()
+                // TODO(MSRV): 1.97 data_offset.isolate_lowest_one()
                 data_align = data_align.min(1 << data_offset.trailing_zeros());
             }
             debug_assert!(data_len != 0, "zero-sized symbols handled previously");
