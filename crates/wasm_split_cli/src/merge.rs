@@ -255,6 +255,7 @@ pub fn merge_chunks(
                 info.included_symbols.extend(part.included_symbols);
             }
         }
+        info.included_symbols.sort_unstable();
     }
     let chunks_after = merged
         .keys()

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 
-use crate::dep_graph::{DepGraph, DepNode, NodeId};
+use crate::dep_graph::{DepGraph, DepNode, NodeId, NodeIds};
 use crate::graph_utils::tarjan_scc::{SccId, SccSearch};
 use crate::options::CostModel;
 use crate::read::{ExportId, ImportId, InputFuncId, InputModule};
@@ -110,14 +110,24 @@ pub fn get_split_points(module: &InputModule) -> Result<Vec<SplitPoint>> {
 
 #[derive(Debug, Default)]
 pub struct OutputModuleInfo {
-    pub included_symbols: HashSet<DepNode>,
-    pub used_shared_deps: HashSet<DepNode>,
+    /// Sorted, see [`Self::includes`].
+    pub included_symbols: Vec<DepNode>,
+    /// Sorted, see [`Self::uses_shared`].
+    pub used_shared_deps: Vec<DepNode>,
     pub is_empty: bool,
     // a map segment_index -> fragments in this module, filled in by DataEmitInfo
     pub data_fragments: HashMap<usize, Vec<data::Fragment>>,
 }
 
 impl OutputModuleInfo {
+    pub fn includes(&self, symbol: &DepNode) -> bool {
+        self.included_symbols.binary_search(symbol).is_ok()
+    }
+
+    pub fn uses_shared(&self, symbol: &DepNode) -> bool {
+        self.used_shared_deps.binary_search(symbol).is_ok()
+    }
+
     pub fn print(&self, module_name: &str, module: &InputModule) {
         print_deps(module_name, module, &self.included_symbols);
     }
@@ -127,7 +137,7 @@ pub fn trace_enabled(verbose: bool) -> bool {
     verbose && tracing::event_enabled!(tracing::Level::TRACE)
 }
 
-fn print_deps(module_name: &str, module: &InputModule, reachable: &HashSet<DepNode>) {
+fn print_deps(module_name: &str, module: &InputModule, reachable: &[DepNode]) {
     let format_dep = |dep: &DepNode| match dep {
         DepNode::Function(index) => {
             let name = module.names.functions.get(index);
@@ -353,6 +363,32 @@ impl SplitModuleIdentifier {
     }
 }
 
+/// The index of the output module that includes a symbol, for all symbols of the input.
+#[derive(Debug, Default)]
+pub struct SymbolOutputModules {
+    ids: NodeIds,
+    /// Indexed by [`NodeId`].
+    modules: Vec<u32>,
+}
+
+impl SymbolOutputModules {
+    const NOT_INCLUDED: u32 = u32::MAX;
+
+    fn new(ids: NodeIds) -> Self {
+        let modules = vec![Self::NOT_INCLUDED; ids.count()];
+        Self { ids, modules }
+    }
+
+    fn set(&mut self, symbol: DepNode, output_module: usize) {
+        self.modules[self.ids.id(symbol) as usize] = output_module as u32;
+    }
+
+    pub fn get(&self, symbol: DepNode) -> Option<usize> {
+        let output_module = self.modules[self.ids.id(symbol) as usize];
+        (output_module != Self::NOT_INCLUDED).then_some(output_module as usize)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SplitProgramInfo {
     pub output_modules: Vec<(SplitModuleIdentifier, OutputModuleInfo)>,
@@ -361,7 +397,7 @@ pub struct SplitProgramInfo {
     pub split_point_exports: HashSet<InputFuncId>,
 
     pub shared_deps: HashSet<DepNode>,
-    pub symbol_output_module: HashMap<DepNode, usize>,
+    pub symbol_output_module: SymbolOutputModules,
     /// A pseudo-unique identifier for the input file and options.
     /// We get better detection if this differs between compilations, but it should be derived from
     /// the input deterministically. Options can (and should) influence this if they lead to different
@@ -593,11 +629,12 @@ pub fn compute_split_modules(
     }
     let mut contents_by_color: Vec<OutputModuleInfo> = Vec::new();
     contents_by_color.resize_with(modules.len(), Default::default);
+    // Ids have the same order as the nodes, so this leaves the symbols of each module sorted.
     for (id, &color) in node_colors.iter().enumerate() {
         if color != Palette::NONE {
             contents_by_color[color as usize]
                 .included_symbols
-                .insert(ids.node(id as NodeId));
+                .push(ids.node(id as NodeId));
         }
     }
     let mut split_module_contents: HashMap<SplitModuleIdentifier, OutputModuleInfo> = modules
@@ -620,8 +657,47 @@ pub fn compute_split_modules(
         }
     }
 
+    // Guarantee that we have a module for each declared on in the code (so that it doesn't get lost during emit).
+    for (index, _) in split_points_by_module.iter().enumerate() {
+        split_module_contents
+            .entry(SplitModuleIdentifier::Split { index })
+            .or_insert_with(|| {
+                // An optimization pass can sometimes merge multiple exported functions across split modules, when
+                // two modules end up doing "the same thing". In that case, a module might be completely empty, i.e.
+                // not have an included symbols.
+                // We still instantiate one, mainly because the loader must still exist. Often, in this case, a chunk
+                // shared by all these "merged" modules contains most of the implementation which must still be loaded.
+                // In any case, the loader is only on the javascript side.
+                OutputModuleInfo {
+                    is_empty: true,
+                    ..OutputModuleInfo::default()
+                }
+            });
+    }
+
+    program_info.output_modules = split_module_contents.into_iter().collect();
+    // We sort by split module here to get a stable assignment from split->output index
+    // An unstable sort is sufficient, no two keys compare equal.
+    program_info
+        .output_modules
+        .sort_unstable_by_key(|(identifier, _)| (*identifier).clone());
+    split_span.record("module_count", program_info.output_modules.len());
+
+    let perf_span = perf_span!("build reverse lookup");
+    let perf_span = perf_span.enter();
+    let mut symbol_output_module = SymbolOutputModules::new(ids);
+    for (output_index, (_, info)) in program_info.output_modules.iter().enumerate() {
+        for &symbol in info.included_symbols.iter() {
+            symbol_output_module.set(symbol, output_index);
+        }
+    }
+    perf_span.exit();
+
     // Now, check for each module which of its dependencies it needs to import from some other module.
-    for (name, out_module) in split_module_contents.iter_mut() {
+    for (output_index, (name, out_module)) in program_info.output_modules.iter_mut().enumerate() {
+        if out_module.is_empty {
+            continue;
+        }
         let perf_span = perf_span!("discover shared deps", module = ?name);
         let _perf_span = perf_span.enter();
         let needed_symbols = out_module
@@ -642,36 +718,23 @@ pub fn compute_split_modules(
                     *called_func_id = *mapped_func_id;
                 }
             }
-            let in_other_module = !out_module.included_symbols.contains(&dep_to_check);
-            if !in_other_module {
-                continue;
-            }
             // data symbols need no tracking for sharing, as long as they are defined
             // when needed, as they don't need to be imported or shimmed.
             if let DepNode::DataSymbol(_) = dep_to_check {
                 continue;
             }
-            out_module.used_shared_deps.insert(dep_to_check);
-            program_info.shared_deps.insert(dep_to_check);
+            let in_other_module = symbol_output_module.get(dep_to_check) != Some(output_index);
+            if in_other_module {
+                out_module.used_shared_deps.push(dep_to_check);
+            }
         }
+        out_module.used_shared_deps.sort_unstable();
+        out_module.used_shared_deps.dedup();
+        program_info
+            .shared_deps
+            .extend(&out_module.used_shared_deps);
     }
-    // Then, guarantee that we have a module for each declared on in the code (so that it doesn't get lost during emit).
-    for (index, _) in split_points_by_module.iter().enumerate() {
-        split_module_contents
-            .entry(SplitModuleIdentifier::Split { index })
-            .or_insert_with(|| {
-                // An optimization pass can sometimes merge multiple exported functions across split modules, when
-                // two modules end up doing "the same thing". In that case, a module might be completely empty, i.e.
-                // not have an included symbols.
-                // We still instantiate one, mainly because the loader must still exist. Often, in this case, a chunk
-                // shared by all these "merged" modules contains most of the implementation which must still be loaded.
-                // In any case, the loader is only on the javascript side.
-                OutputModuleInfo {
-                    is_empty: true,
-                    ..OutputModuleInfo::default()
-                }
-            });
-    }
+    program_info.symbol_output_module = symbol_output_module;
 
     for split_point in &split_points {
         program_info
@@ -682,25 +745,6 @@ pub fn compute_split_modules(
             .insert(split_point.export_func);
     }
     program_info.split_points = split_points;
-
-    program_info.output_modules = split_module_contents.into_iter().collect();
-    // We sort by split module here to get a stable assignment from split->output index
-    // An unstable sort is sufficient, no two keys compare equal.
-    program_info
-        .output_modules
-        .sort_unstable_by_key(|(identifier, _)| (*identifier).clone());
-    split_span.record("module_count", program_info.output_modules.len());
-
-    let perf_span = perf_span!("build reverse lookup");
-    let perf_span = perf_span.enter();
-    for (output_index, (_, info)) in program_info.output_modules.iter().enumerate() {
-        for &symbol in info.included_symbols.iter() {
-            program_info
-                .symbol_output_module
-                .insert(symbol, output_index);
-        }
-    }
-    perf_span.exit();
 
     let perf_span = perf_span!("data symbols");
     let perf_span = perf_span.enter();
