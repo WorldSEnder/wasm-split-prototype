@@ -19,9 +19,10 @@
 //! Greedy: take the smallest chunk, merge it where that saves the most, leave it
 //! alone if nothing saves anything, repeat until a whole pass merges nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use fixedbitset::FixedBitSet;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use wasmparser::SymbolInfo;
 
 use crate::BernoulliCost;
@@ -107,16 +108,33 @@ impl CostTable {
         cost_a + self.cost(b.split_count, b.size) - self.cost(union, a.size + b.size)
     }
 
+    fn summary(&self, index: usize, group: &Group) -> Summary {
+        Summary {
+            index,
+            split_count: group.split_count,
+            size: group.size,
+            cost: self.cost(group.split_count, group.size),
+        }
+    }
+
     /// An upper bound for [`Self::saving`] if `b` is not the main module, without looking
     /// at the split sets: their union has at least as many splits as the larger one.
-    fn max_saving(&self, a: &Group, b: &Group) -> f64 {
-        let separate = self.cost(a.split_count, a.size) + self.cost(b.split_count, b.size);
+    fn max_saving(&self, a: &Summary, b: &Summary) -> f64 {
         let min_union = a.split_count.max(b.split_count);
         let size = a.size + b.size;
         // Far larger than the rounding errors in `saving`, whatever the load chances are.
         let margin = 1e-9 * (self.request_cost + size as f64);
-        separate - self.cost(min_union, size) + margin
+        a.cost + b.cost - self.cost(min_union, size) + margin
     }
+}
+
+/// What [`CostTable::max_saving`] needs to know about a group. Merging compares every small
+/// chunk with all others, which is much faster if these numbers are next to each other.
+struct Summary {
+    index: usize,
+    split_count: usize,
+    size: usize,
+    cost: f64,
 }
 
 /// Greedily merges groups for as long as that lowers the expected cost.
@@ -126,28 +144,33 @@ fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
     let mut alive: Vec<bool> = vec![true; groups.len()];
     let max_splits = groups.iter().map(|g| g.splits.len()).max().unwrap_or(0);
     let cost = CostTable::new(cost, max_splits);
+    // The remaining chunks, in ascending order of their index.
+    let mut chunks: Vec<Summary> = (1..groups.len())
+        .map(|g| cost.summary(g, &groups[g]))
+        .collect();
     loop {
-        let mut settled = vec![false; groups.len()];
+        // The chunks that this pass has not looked at yet, smallest first.
+        let mut queue: BTreeSet<(usize, usize)> = chunks
+            .iter()
+            .map(|chunk| (chunk.size, chunk.index))
+            .collect();
         let mut merged_any = false;
-        while let Some(small) = (1..groups.len())
-            .filter(|&g| alive[g] && !settled[g])
-            .min_by_key(|&g| (groups[g].size, g))
-        {
+        while let Some((_, small)) = queue.pop_first() {
+            let summary = cost.summary(small, &groups[small]);
             // The main module is always a target.
             let (mut saving, mut target) = (cost.saving(&groups[small], &groups[0]), 0);
-            for g in (1..groups.len()).filter(|&g| g != small && alive[g]) {
+            for chunk in chunks.iter().filter(|chunk| chunk.index != small) {
                 // Counting the union in `saving` is slow, and most groups can't win.
-                if cost.max_saving(&groups[small], &groups[g]) < saving {
+                if cost.max_saving(&summary, chunk) < saving {
                     continue;
                 }
-                let candidate = cost.saving(&groups[small], &groups[g]);
+                let candidate = cost.saving(&groups[small], &groups[chunk.index]);
                 // The lowest index wins a tie, so the output is reproducible.
                 if candidate > saving {
-                    (saving, target) = (candidate, g);
+                    (saving, target) = (candidate, chunk.index);
                 }
             }
             if saving <= 0.0 {
-                settled[small] = true;
                 continue;
             }
             let taken = std::mem::replace(
@@ -163,10 +186,18 @@ fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
             alive[small] = false;
             merged_any = true;
             let into = &mut groups[target];
+            let was_queued = queue.remove(&(into.size, target));
             into.splits.union_with(&taken.splits);
             into.split_count = into.splits.count_ones(..);
             into.size += taken.size;
             into.members.extend(taken.members);
+            if was_queued {
+                queue.insert((into.size, target));
+            }
+            chunks.retain(|chunk| chunk.index != small);
+            if let Some(chunk) = chunks.iter_mut().find(|chunk| chunk.index == target) {
+                *chunk = cost.summary(target, into);
+            }
         }
         if !merged_any {
             return alive;
@@ -215,17 +246,20 @@ pub fn merge_chunks(
         .filter(|id| matches!(id, SplitModuleIdentifier::Chunk { .. }))
         .collect();
     chunk_ids.sort();
-    for id in chunk_ids {
+    let sizes: Vec<usize> = chunk_ids
+        .par_iter()
+        .map(|id| estimated_size(module, &contents[*id]))
+        .collect();
+    for (id, size) in chunk_ids.into_iter().zip(sizes) {
         let SplitModuleIdentifier::Chunk { needed_by: set } = id else {
             unreachable!()
         };
-        let info = &contents[id];
         let mut splits = FixedBitSet::with_capacity(capacity);
         splits.union_with(set);
         groups.push(Group {
             split_count: splits.count_ones(..),
             splits,
-            size: estimated_size(module, info),
+            size,
             is_main: false,
             members: vec![id.clone()],
         });
@@ -372,7 +406,8 @@ mod tests {
             let cost = CostTable::new(&cost, SPLITS);
             for a in &groups {
                 for b in &groups {
-                    assert!(cost.saving(a, b) <= cost.max_saving(a, b));
+                    let max_saving = cost.max_saving(&cost.summary(0, a), &cost.summary(0, b));
+                    assert!(cost.saving(a, b) <= max_saving);
                 }
             }
         }
