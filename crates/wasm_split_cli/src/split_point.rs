@@ -6,7 +6,7 @@ use crate::graph_utils::tarjan_scc::{SccEvent, SccId, TarjanSccResult};
 use crate::options::CostModel;
 use crate::read::{ExportId, ImportId, InputFuncId, InputModule};
 use crate::tracing_support::perf_span;
-use eyre::{anyhow, bail, Result};
+use eyre::{Result, anyhow, bail};
 use fixedbitset::FixedBitSet;
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -206,7 +206,7 @@ fn get_main_module_roots(module: &InputModule, split_points: &[SplitPoint]) -> H
                     .split_marker_globals
                     .contains(&(*index as usize)) =>
             {
-                continue
+                continue;
             }
             wasmparser::ExternalKind::Global => DepNode::Global(*index as usize),
             wasmparser::ExternalKind::Tag => DepNode::Tag(*index as usize),

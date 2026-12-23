@@ -4,8 +4,8 @@ use quote::{format_ident, quote, quote_spanned};
 use sha2::Digest;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
-use syn::{parenthesized, parse_quote, Attribute, Block, Pat, Path, ReturnType};
-use syn::{parse_macro_input, spanned::Spanned, Ident, ItemFn, LitStr, Signature, Token};
+use syn::{Attribute, Block, Pat, Path, ReturnType, parenthesized, parse_quote};
+use syn::{Ident, ItemFn, LitStr, Signature, Token, parse_macro_input, spanned::Spanned};
 
 mod magic_constants;
 use magic_constants::PLACEHOLDER_IMPORT_MODULE;
@@ -81,7 +81,7 @@ impl Parse for Args {
                     return Err(syn::Error::new(
                         option.span(),
                         "No such option for the `split` macro.",
-                    ))
+                    ));
                 }
             }
         }
@@ -332,7 +332,9 @@ pub fn wasm_split(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let mut extra_code = quote! {};
     if let Some(deprecated_opt) = deprecated_link_opt {
-        let deprecation_note = format!("The `{deprecated_opt}` option should not be used, since the wasm_split_cli fixes the import path with improved target knowledge.");
+        let deprecation_note = format!(
+            "The `{deprecated_opt}` option should not be used, since the wasm_split_cli fixes the import path with improved target knowledge."
+        );
         extra_code.extend(quote! {
             const _: () = {
                 #[allow(nonstandard_style)]

@@ -2,7 +2,7 @@
 
 #[path = "./magic_constants.rs"]
 mod magic_constants;
-use magic_constants::{link_section, SubsectionTag, Version};
+use magic_constants::{SubsectionTag, Version, link_section};
 
 const fn usize_to_u32(len: usize) -> u32 {
     // We ... don't assume usize is bigger or smaller than a u32,

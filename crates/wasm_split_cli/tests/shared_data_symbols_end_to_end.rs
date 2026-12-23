@@ -64,7 +64,7 @@ use wasm_encoder::{
 };
 use wasmparser::{DataKind, Operator, Parser, Payload};
 
-use wasm_split_cli_support::{transform, CostModel, Options};
+use wasm_split_cli_support::{CostModel, Options, transform};
 
 #[path = "../src/magic_constants.rs"]
 mod magic_constants;

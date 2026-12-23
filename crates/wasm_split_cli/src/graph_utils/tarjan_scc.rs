@@ -182,10 +182,10 @@ impl<'r, Node: Copy + Eq + Hash> TarjanState<'r, Node> {
         let v_lowlink = &mut v_state.lowlink;
         self.stack.push(vertex);
         let neighbors = self.graph.get(&vertex);
-        if let Some(deps) = neighbors {
-            if !self.wbg_in_main.is_disjoint(deps) {
-                v_state.marked_for_main = true;
-            }
+        if let Some(deps) = neighbors
+            && !self.wbg_in_main.is_disjoint(deps)
+        {
+            v_state.marked_for_main = true;
         }
         for &neighbor in neighbors.into_iter().flatten() {
             if let Some(&VertexState { lowlink, .. }) = self.vertex_state.get(&neighbor) {

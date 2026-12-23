@@ -24,12 +24,12 @@ use std::collections::HashMap;
 use fixedbitset::FixedBitSet;
 use wasmparser::SymbolInfo;
 
+use crate::BernoulliCost;
 use crate::dep_graph::DepNode;
 use crate::options::CostModel;
 use crate::read::InputModule;
 use crate::split_point::{OutputModuleInfo, SplitModuleIdentifier};
 use crate::tracing_support::perf_span;
-use crate::BernoulliCost;
 
 /// Emitted bytes do not track input bytes exactly, but code and data dominate both.
 /// Data symbols can overlap (string tail merging), so this may count some bytes twice.
