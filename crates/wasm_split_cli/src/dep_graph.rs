@@ -24,7 +24,138 @@ pub enum DepNode {
     Memory(MemoryId),
 }
 
-pub type DepGraph = HashMap<DepNode, HashSet<DepNode>>;
+/// The position of a [`DepNode`] among all nodes of a module, see [`NodeIds`].
+pub type NodeId = u32;
+
+/// Numbers all nodes of a module consecutively, in the order of [`DepNode`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NodeIds {
+    /// The first id of each kind of node, followed by the number of all nodes.
+    starts: [usize; 7],
+}
+
+impl NodeIds {
+    fn new(module: &InputModule) -> Self {
+        Self::from_counts([
+            module.imported_funcs.len() + module.defined_funcs.len(),
+            module.reloc_info.symbols.len(),
+            module.imported_globals_num + module.globals.len(),
+            // The indirect function table and the main memory are always considered used,
+            // even if the module does not have them.
+            (module.imported_tables_num + module.tables.len())
+                .max(module.reloc_info.indirect_table + 1),
+            module.imported_tags_num + module.tags.len(),
+            (module.imported_memories_num + module.memories.len()).max(1),
+        ])
+    }
+
+    fn from_counts(counts: [usize; 6]) -> Self {
+        let mut starts = [0; 7];
+        for (kind, count) in counts.into_iter().enumerate() {
+            starts[kind + 1] = starts[kind] + count;
+        }
+        assert!(NodeId::try_from(starts[6]).is_ok(), "too many symbols");
+        Self { starts }
+    }
+
+    pub fn count(&self) -> usize {
+        self.starts[6]
+    }
+
+    pub fn id(&self, node: DepNode) -> NodeId {
+        let (kind, index) = match node {
+            DepNode::Function(index) => (0, index),
+            DepNode::DataSymbol(index) => (1, index),
+            DepNode::Global(index) => (2, index),
+            DepNode::Table(index) => (3, index),
+            DepNode::Tag(index) => (4, index),
+            DepNode::Memory(index) => (5, index),
+        };
+        let id = self.starts[kind] + index;
+        assert!(id < self.starts[kind + 1], "{node:?} is out of range");
+        id as NodeId
+    }
+
+    pub fn node(&self, id: NodeId) -> DepNode {
+        let id = id as usize;
+        let kind = self.starts[1..].partition_point(|&end| end <= id);
+        let index = id - self.starts[kind];
+        match kind {
+            0 => DepNode::Function(index),
+            1 => DepNode::DataSymbol(index),
+            2 => DepNode::Global(index),
+            3 => DepNode::Table(index),
+            4 => DepNode::Tag(index),
+            5 => DepNode::Memory(index),
+            _ => unreachable!("node ids are only created by `Self::id`"),
+        }
+    }
+}
+
+/// The direct dependencies of all nodes.
+///
+/// There can be millions of nodes, most of them with a few dependencies. A collection per node
+/// would scatter them all over the heap, so all dependencies are in one list instead.
+pub struct DepGraph {
+    pub ids: NodeIds,
+    /// The dependencies of node `id` are at `starts[id]..starts[id + 1]` in `targets`.
+    starts: Vec<u32>,
+    targets: Vec<NodeId>,
+}
+
+impl DepGraph {
+    fn new(ids: NodeIds, edges: Vec<(NodeId, NodeId)>) -> Self {
+        assert!(u32::try_from(edges.len()).is_ok(), "too many dependencies");
+        // Group the edges by their origin with a counting sort.
+        let mut starts = vec![0; ids.count() + 1];
+        for &(from, _) in &edges {
+            starts[from as usize + 1] += 1;
+        }
+        for id in 0..ids.count() {
+            starts[id + 1] += starts[id];
+        }
+        let mut next = starts.clone();
+        let mut targets = vec![0; edges.len()];
+        for (from, to) in edges {
+            let slot = &mut next[from as usize];
+            targets[*slot as usize] = to;
+            *slot += 1;
+        }
+        // Then sort each group and move it to the front, without the duplicates.
+        let mut kept = 0;
+        for id in 0..ids.count() {
+            let group = starts[id] as usize..next[id] as usize;
+            targets[group.clone()].sort_unstable();
+            starts[id] = kept as u32;
+            for index in group {
+                let target = targets[index];
+                if kept == starts[id] as usize || targets[kept - 1] != target {
+                    targets[kept] = target;
+                    kept += 1;
+                }
+            }
+        }
+        starts[ids.count()] = kept as u32;
+        targets.truncate(kept);
+        Self {
+            ids,
+            starts,
+            targets,
+        }
+    }
+
+    /// The direct dependencies of a node, sorted and without duplicates.
+    pub fn dependencies(&self, id: NodeId) -> &[NodeId] {
+        let id = id as usize;
+        &self.targets[self.starts[id] as usize..self.starts[id + 1] as usize]
+    }
+
+    /// A graph of functions, for testing.
+    #[cfg(test)]
+    pub fn of_functions(count: usize, edges: &[(NodeId, NodeId)]) -> Self {
+        Self::new(NodeIds::from_counts([count, 0, 0, 0, 0, 0]), edges.to_vec())
+    }
+}
 
 pub struct Dependencies {
     pub graph: DepGraph,
@@ -35,10 +166,10 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
     let perf_span = perf_span!("gather dependencies");
     let _perf_span = perf_span.enter();
 
-    struct Builder<'a, 'm>(DepGraph, &'a InputModule<'m>);
+    struct Builder<'a, 'm>(Vec<(NodeId, NodeId)>, &'a InputModule<'m>, NodeIds);
     impl Builder<'_, '_> {
         fn add_dep(&mut self, a: DepNode, b: DepNode) {
-            self.0.entry(a).or_default().insert(b);
+            self.0.push((self.2.id(a), self.2.id(b)));
         }
         fn add_reloc_dep(&mut self, a: DepNode, relocation: &RelocationEntry) -> Result<()> {
             let target = match self.1.reloc_info.expand_relocation(relocation)? {
@@ -62,17 +193,21 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
         }
     }
 
-    let mut deps = Builder(DepGraph::new(), module);
-    let mut fns_with_relocs = HashSet::<InputFuncId>::new();
+    let ids = NodeIds::new(module);
+    let mut deps = Builder(Vec::new(), module, ids);
+    let mut fns_with_relocs = vec![false; module.imported_funcs.len() + module.defined_funcs.len()];
 
     let perf_span = perf_span!("function deps from relocs", func_count = field::Empty);
     let perf_guard = perf_span.enter();
     for dep_entry in iter_functions_with_relocs(module) {
         let (func_index, entry) = dep_entry?;
-        fns_with_relocs.insert(func_index);
+        fns_with_relocs[func_index] = true;
         deps.add_reloc_dep(DepNode::Function(func_index), entry)?;
     }
-    perf_span.record("func_count", fns_with_relocs.len());
+    perf_span.record(
+        "func_count",
+        fns_with_relocs.iter().filter(|&&has| has).count(),
+    );
     perf_guard.exit();
 
     let perf_span = perf_span!("stub function check", stub_count = field::Empty);
@@ -84,7 +219,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
 
     for (i, defined_func) in module.defined_funcs.iter().enumerate() {
         let idx = imported_fns_len + i;
-        if fns_with_relocs.contains(&idx) {
+        if fns_with_relocs[idx] {
             continue;
         }
 
@@ -158,7 +293,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
 
     // Global symbols exporting the memory address of a symbol depend on that symbols
     Ok(Dependencies {
-        graph: deps.0,
+        graph: DepGraph::new(ids, deps.0),
         stub_fns,
     })
 }

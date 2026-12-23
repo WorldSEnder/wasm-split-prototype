@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 
-use crate::dep_graph::{DepGraph, DepNode};
-use crate::graph_utils::tarjan_scc::{SccEvent, SccId, TarjanSccResult};
+use crate::dep_graph::{DepGraph, DepNode, NodeId};
+use crate::graph_utils::tarjan_scc::{SccId, SccSearch};
 use crate::options::CostModel;
 use crate::read::{ExportId, ImportId, InputFuncId, InputModule};
 use crate::tracing_support::perf_span;
@@ -402,81 +402,136 @@ impl SplitProgramInfo {
     }
 }
 
+/// A small number for a [`SplitModuleIdentifier`], see [`Palette`].
+type Color = u32;
+
+/// Numbers the distinct modules that symbols end up in.
+///
+/// Almost all symbols share their module with many others, so comparing and combining these
+/// numbers replaces most of the work on the sets of splits.
+struct Palette {
+    modules: Vec<SplitModuleIdentifier>,
+    colors: HashMap<SplitModuleIdentifier, Color>,
+    mixed: HashMap<(Color, Color), Color>,
+}
+
+impl Palette {
+    /// Not needed by any module.
+    const NONE: Color = 0;
+    const MAIN: Color = 1;
+
+    fn new() -> Self {
+        let main = SplitModuleIdentifier::Main;
+        Self {
+            // The module at the index of `NONE` is only a placeholder.
+            modules: vec![main.clone(), main.clone()],
+            colors: HashMap::from([(main, Self::MAIN)]),
+            mixed: HashMap::new(),
+        }
+    }
+
+    fn color_of(&mut self, module: SplitModuleIdentifier) -> Color {
+        *self.colors.entry(module).or_insert_with_key(|module| {
+            self.modules.push(module.clone());
+            (self.modules.len() - 1) as Color
+        })
+    }
+
+    /// The color of symbols that are needed by the modules of both colors.
+    fn mix(&mut self, a: Color, b: Color) -> Color {
+        if a == b || b == Self::NONE {
+            return a;
+        }
+        if a == Self::NONE {
+            return b;
+        }
+        if a == Self::MAIN || b == Self::MAIN {
+            return Self::MAIN;
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&mixed) = self.mixed.get(&key) {
+            return mixed;
+        }
+        let mut module = self.modules[a as usize].clone();
+        module.also_in(&self.modules[b as usize]);
+        let mixed = self.color_of(module);
+        self.mixed.insert(key, mixed);
+        mixed
+    }
+}
+
 struct DepGraphAnalysis<'g> {
     dep_graph: &'g DepGraph,
-    wbg_rooting_deps: &'g HashSet<DepNode>,
-    scc_searcher: TarjanSccResult,
-    scc_root_colors: HashMap<SccId, SplitModuleIdentifier>,
-}
-
-struct DepGraphPainter<It> {
-    scc_events: It,
-    scc_colors: HashMap<SccId, SplitModuleIdentifier>,
-    color: SplitModuleIdentifier,
-}
-
-fn color_all<It, T>(
-    color_map: &mut HashMap<T, SplitModuleIdentifier>,
-    roots: It,
-    color: SplitModuleIdentifier,
-) where
-    It: IntoIterator<Item = T>,
-    T: Eq + std::hash::Hash,
-{
-    for root in roots {
-        color_map
-            .entry(root)
-            .and_modify(|module| module.also_in(&color))
-            .or_insert(color.clone());
-    }
+    wbg_rooting_deps: &'g [NodeId],
+    scc_search: SccSearch<'g>,
+    scc_root_colors: Vec<(SccId, Color)>,
+    palette: Palette,
 }
 
 impl<'g> DepGraphAnalysis<'g> {
-    fn new(dep_graph: &'g DepGraph, wbg_rooting_deps: &'g HashSet<DepNode>) -> Self {
+    fn new(dep_graph: &'g DepGraph, wbg_rooting_deps: &'g [NodeId]) -> Self {
         Self {
             dep_graph,
             wbg_rooting_deps,
-            scc_searcher: TarjanSccResult::new(),
-            scc_root_colors: HashMap::new(),
+            scc_search: SccSearch::new(dep_graph),
+            scc_root_colors: vec![],
+            palette: Palette::new(),
         }
     }
-    fn explore(&mut self, roots: HashSet<DepNode>, color: SplitModuleIdentifier) {
-        let scc_roots = self
-            .scc_searcher
-            .explore(&roots, self.dep_graph, self.wbg_rooting_deps);
-        color_all(&mut self.scc_root_colors, scc_roots, color);
-    }
-    fn into_painter(self) -> DepGraphPainter<impl Iterator<Item = SccEvent>> {
-        let topsort = self.scc_searcher.into_topsort();
-        DepGraphPainter {
-            scc_events: topsort.into_iter().rev(),
-            scc_colors: self.scc_root_colors,
-            color: SplitModuleIdentifier::Main,
-        }
-    }
-}
 
-impl<It: Iterator<Item = SccEvent>> DepGraphPainter<It> {
-    fn next(&mut self) -> Option<(DepNode, &SplitModuleIdentifier)> {
-        loop {
-            match self.scc_events.next()? {
-                SccEvent::Next {
-                    this,
-                    out_edges,
-                    marked_for_main,
-                } => {
-                    self.color = self.scc_colors.remove(&this).unwrap();
-                    if marked_for_main {
-                        self.color = SplitModuleIdentifier::Main;
+    fn explore(&mut self, roots: HashSet<DepNode>, color: SplitModuleIdentifier) {
+        let color = self.palette.color_of(color);
+        for root in roots {
+            let scc = self.scc_search.explore(self.dep_graph.ids.id(root));
+            self.scc_root_colors.push((scc, color));
+        }
+    }
+
+    /// Returns the color of every node, and the modules of all colors.
+    fn paint(self) -> (Vec<Color>, Vec<SplitModuleIdentifier>) {
+        let Self {
+            dep_graph,
+            wbg_rooting_deps,
+            scc_search,
+            scc_root_colors,
+            mut palette,
+        } = self;
+        let mut scc_colors = vec![Palette::NONE; scc_search.component_count() + 1];
+        for (scc, color) in scc_root_colors {
+            let scc_color = &mut scc_colors[scc as usize];
+            *scc_color = palette.mix(*scc_color, color);
+        }
+        let mut node_colors = vec![Palette::NONE; dep_graph.ids.count()];
+        // In this order, everything that depends on a component comes before it.
+        for scc in (1..=scc_search.component_count() as SccId).rev() {
+            let members = scc_search.members_of(scc);
+            let mut color = scc_colors[scc as usize];
+            if members
+                .iter()
+                .any(|&node| depends_on_any(dep_graph, node, wbg_rooting_deps))
+            {
+                color = Palette::MAIN;
+            }
+            for &node in members {
+                node_colors[node as usize] = color;
+                for &dependency in dep_graph.dependencies(node) {
+                    let dep_scc = scc_search.component_of(dependency);
+                    if dep_scc != scc {
+                        let dep_color = &mut scc_colors[dep_scc as usize];
+                        *dep_color = palette.mix(*dep_color, color);
                     }
-                    color_all(&mut self.scc_colors, out_edges, self.color.clone());
-                }
-                SccEvent::Member { node } => {
-                    return Some((node, &self.color));
                 }
             }
         }
+        (node_colors, palette.modules)
     }
+}
+
+fn depends_on_any(dep_graph: &DepGraph, node: NodeId, others: &[NodeId]) -> bool {
+    let dependencies = dep_graph.dependencies(node);
+    others
+        .iter()
+        .any(|other| dependencies.binary_search(other).is_ok())
 }
 
 pub fn compute_split_modules(
@@ -499,12 +554,12 @@ pub fn compute_split_modules(
         .iter()
         .map(|split_point| (split_point.import_func, split_point.export_func))
         .collect();
-    let split_point_imports: HashSet<_> = split_func_map
-        .keys()
-        .map(|&import| DepNode::Function(import))
-        .collect();
 
-    let wbg_rooting_deps = wbg_rooting_funs(dep_graph, module);
+    let ids = dep_graph.ids;
+    let wbg_rooting_deps: Vec<_> = wbg_rooting_funs(dep_graph, module)
+        .into_iter()
+        .map(|dep| ids.id(dep))
+        .collect();
     let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps);
 
     // Determine reachable symbols (excluding main module symbols) for each
@@ -532,18 +587,24 @@ pub fn compute_split_modules(
     // accordingly.
     let perf_span = perf_span!("paint dep nodes");
     let perf_span = perf_span.enter();
-    let mut painter = graph_analysis.into_painter();
-    let mut split_module_contents = HashMap::<SplitModuleIdentifier, OutputModuleInfo>::new();
-    while let Some((node, color)) = painter.next() {
-        if split_point_imports.contains(&node) {
-            continue;
-        }
-        let module = match split_module_contents.get_mut(color) {
-            Some(module) => module,
-            None => split_module_contents.entry(color.clone()).or_default(),
-        };
-        module.included_symbols.insert(node);
+    let (mut node_colors, modules) = graph_analysis.paint();
+    for &import in split_func_map.keys() {
+        node_colors[ids.id(DepNode::Function(import)) as usize] = Palette::NONE;
     }
+    let mut contents_by_color: Vec<OutputModuleInfo> = Vec::new();
+    contents_by_color.resize_with(modules.len(), Default::default);
+    for (id, &color) in node_colors.iter().enumerate() {
+        if color != Palette::NONE {
+            contents_by_color[color as usize]
+                .included_symbols
+                .insert(ids.node(id as NodeId));
+        }
+    }
+    let mut split_module_contents: HashMap<SplitModuleIdentifier, OutputModuleInfo> = modules
+        .into_iter()
+        .zip(contents_by_color)
+        .filter(|(_, contents)| !contents.included_symbols.is_empty())
+        .collect();
     perf_span.exit();
     // Merge shared chunks before deciding imports, so every later step sees the merged
     // modules.
@@ -553,10 +614,7 @@ pub fn compute_split_modules(
             let DepNode::Function(func_id) = *node else {
                 continue;
             };
-            if dep_graph
-                .get(node)
-                .is_some_and(|deps| !deps.is_disjoint(&wbg_rooting_deps))
-            {
+            if depends_on_any(dep_graph, ids.id(*node), &wbg_rooting_deps) {
                 program_info.needs_shim_in_main.insert(func_id);
             }
         }
@@ -569,9 +627,8 @@ pub fn compute_split_modules(
         let needed_symbols = out_module
             .included_symbols
             .iter()
-            .filter_map(|dep| dep_graph.get(dep))
-            .flatten()
-            .cloned()
+            .flat_map(|dep| dep_graph.dependencies(ids.id(*dep)))
+            .map(|&dep| ids.node(dep))
             // We share two symbols always:
             // - memory 0 since no relocations for memories exist, and this is our main memory
             // - the indirect function table. We could track the need for this via usages of `TableIndex` relocations (and some other uses),
