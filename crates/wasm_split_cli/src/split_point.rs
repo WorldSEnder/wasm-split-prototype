@@ -9,6 +9,7 @@ use crate::tracing_support::perf_span;
 use eyre::{Result, anyhow, bail};
 use fixedbitset::FixedBitSet;
 use lazy_static::lazy_static;
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use regex::Regex;
 use tracing::{field, trace, warn};
 use wasmparser::TypeRef;
@@ -500,16 +501,27 @@ struct DepGraphAnalysis<'g> {
     dep_graph: &'g DepGraph,
     wbg_rooting_deps: &'g [NodeId],
     scc_search: SccSearch<'g>,
+    /// The components up to this one are exactly those reachable from the main module's roots.
+    last_main_scc: SccId,
     scc_root_colors: Vec<(SccId, Color)>,
     palette: Palette,
 }
 
 impl<'g> DepGraphAnalysis<'g> {
-    fn new(dep_graph: &'g DepGraph, wbg_rooting_deps: &'g [NodeId]) -> Self {
+    fn new(
+        dep_graph: &'g DepGraph,
+        wbg_rooting_deps: &'g [NodeId],
+        main_roots: HashSet<DepNode>,
+    ) -> Self {
+        let mut scc_search = SccSearch::new(dep_graph);
+        for root in main_roots {
+            scc_search.explore(dep_graph.ids.id(root));
+        }
         Self {
             dep_graph,
             wbg_rooting_deps,
-            scc_search: SccSearch::new(dep_graph),
+            last_main_scc: scc_search.component_count() as SccId,
+            scc_search,
             scc_root_colors: vec![],
             palette: Palette::new(),
         }
@@ -529,6 +541,7 @@ impl<'g> DepGraphAnalysis<'g> {
             dep_graph,
             wbg_rooting_deps,
             scc_search,
+            last_main_scc,
             scc_root_colors,
             mut palette,
         } = self;
@@ -538,8 +551,15 @@ impl<'g> DepGraphAnalysis<'g> {
             *scc_color = palette.mix(*scc_color, color);
         }
         let mut node_colors = vec![Palette::NONE; dep_graph.ids.count()];
+        // The dependencies of the main module are in the main module, so there is no need to
+        // follow them.
+        for scc in 1..=last_main_scc {
+            for &node in scc_search.members_of(scc) {
+                node_colors[node as usize] = Palette::MAIN;
+            }
+        }
         // In this order, everything that depends on a component comes before it.
-        for scc in (1..=scc_search.component_count() as SccId).rev() {
+        for scc in (last_main_scc + 1..=scc_search.component_count() as SccId).rev() {
             let members = scc_search.members_of(scc);
             let mut color = scc_colors[scc as usize];
             if members
@@ -596,7 +616,6 @@ pub fn compute_split_modules(
         .into_iter()
         .map(|dep| ids.id(dep))
         .collect();
-    let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps);
 
     // Determine reachable symbols (excluding main module symbols) for each
     // split module. Symbols may be reachable from more than one split module;
@@ -604,7 +623,7 @@ pub fn compute_split_modules(
     let perf_span = perf_span!("explore module", module = "<main>");
     let perf_span = perf_span.enter();
     let main_roots = get_main_module_roots(module, &split_points);
-    graph_analysis.explore(main_roots, SplitModuleIdentifier::Main);
+    let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps, main_roots);
     perf_span.exit();
 
     let mut program_info = SplitProgramInfo::default();
@@ -694,12 +713,13 @@ pub fn compute_split_modules(
     perf_span.exit();
 
     // Now, check for each module which of its dependencies it needs to import from some other module.
-    for (output_index, (name, out_module)) in program_info.output_modules.iter_mut().enumerate() {
+    let perf_span = perf_span!("discover shared deps");
+    let perf_span = perf_span.enter();
+    let output_modules = program_info.output_modules.par_iter_mut().enumerate();
+    output_modules.for_each(|(output_index, (_, out_module))| {
         if out_module.is_empty {
-            continue;
+            return;
         }
-        let perf_span = perf_span!("discover shared deps", module = ?name);
-        let _perf_span = perf_span.enter();
         let needed_symbols = out_module
             .included_symbols
             .iter()
@@ -730,10 +750,13 @@ pub fn compute_split_modules(
         }
         out_module.used_shared_deps.sort_unstable();
         out_module.used_shared_deps.dedup();
+    });
+    for (_, out_module) in &program_info.output_modules {
         program_info
             .shared_deps
             .extend(&out_module.used_shared_deps);
     }
+    perf_span.exit();
     program_info.symbol_output_module = symbol_output_module;
 
     for split_point in &split_points {
