@@ -1,8 +1,8 @@
 ## wasm-split-cli vfuture
 
-- Speed up the dependency analysis and the merging of chunks, mainly by storing the dependency
-  graph in one allocation. Splitting a module with 5 million functions takes about a third of the
-  time. The output does not change.
+- Speed up splitting, mainly by storing the dependency graph in one allocation, and by parsing
+  the input and writing the output on several threads. Splitting a module with 5 million
+  functions takes about a quarter of the time. The output does not change.
 
 ## wasm-split-cli v0.2.5
 
