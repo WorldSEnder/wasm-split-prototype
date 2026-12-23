@@ -71,9 +71,9 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
     // (2) dependency analysis and decide on splits
     let deps_span = perf_span!("dependency-analysis");
     let deps_span = deps_span.enter();
-    let (deps, canary_export_name) = rayon::join(
+    let (deps, canary_hasher) = rayon::join(
         instrument_once(|| dep_graph::get_dependencies(&module)),
-        instrument_once(|| split_point::canary_export_name(&module)),
+        instrument_once(|| split_point::canary_hasher(&module)),
     );
     let deps = deps?;
     let split_points = split_point::get_split_points(&module)?;
@@ -90,7 +90,7 @@ fn run_transform(opts: Options) -> Result<SplitWasm> {
         &deps.graph,
         split_points,
         cost_model,
-        canary_export_name,
+        canary_hasher,
     )?;
     deps_span.exit();
 

@@ -595,7 +595,7 @@ pub fn compute_split_modules(
     dep_graph: &DepGraph,
     split_points: Vec<SplitPoint>,
     cost_model: &CostModel,
-    canary_export_name: String,
+    canary_hasher: Option<DefaultHasher>,
 ) -> Result<SplitProgramInfo> {
     let split_span = perf_span!("compute splits", module_count = field::Empty);
     let _perf_span = split_span.enter();
@@ -785,26 +785,30 @@ pub fn compute_split_modules(
     }
     perf_span.exit();
 
-    program_info.canary_export_name = canary_export_name;
-    Ok(program_info)
-}
-
-pub fn canary_export_name(module: &InputModule) -> String {
-    if module.options.debug_assertions {
-        // This exact implementation can differ between different compilations of the CLI, specifically
-        // between rust versions. That is fine and intended.
-        let perf_span = perf_span!("canary fingerprint");
-        let _perf_span = perf_span.enter();
-        let mut hasher = DefaultHasher::new();
-        hasher.write(env!("CARGO_PKG_VERSION").as_bytes()); // TODO: hasher.write_str(_) once that's stabilized
-        hasher.write(module.raw);
+    program_info.canary_export_name = if let Some(hasher) = canary_hasher {
         // once options impact the output module, these should be hashed too
         // TODO: hash outcome of merge for the canary to be differential against cost models.
         format!("__canary_{:x}", hasher.finish())
     } else {
         // should never land in the output
         "[canary disabled]".to_string()
+    };
+    Ok(program_info)
+}
+
+/// The fingerprint of the input for the canary, or `None` if there is no canary.
+pub fn canary_hasher(module: &InputModule) -> Option<DefaultHasher> {
+    if !module.options.debug_assertions {
+        return None;
     }
+    // This exact implementation can differ between different compilations of the CLI, specifically
+    // between rust versions. That is fine and intended.
+    let perf_span = perf_span!("canary fingerprint");
+    let _perf_span = perf_span.enter();
+    let mut hasher = DefaultHasher::new();
+    hasher.write(env!("CARGO_PKG_VERSION").as_bytes()); // TODO: hasher.write_str(_) once that's stabilized
+    hasher.write(module.raw);
+    Some(hasher)
 }
 
 fn module_defines_anything(
