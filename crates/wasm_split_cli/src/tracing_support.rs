@@ -1,4 +1,4 @@
-use tracing::{field, span::Entered, Span};
+use tracing::{Span, field, span::Entered};
 
 pub struct TraceCtx {
     span: Option<Span>,

@@ -4,7 +4,7 @@ use std::{
     sync::OnceLock,
 };
 
-use eyre::{anyhow, bail, ensure, Result};
+use eyre::{Result, anyhow, bail, ensure};
 use tracing::{field, trace};
 use wasmparser::{
     CustomSectionReader, Data, DataKind, DataSectionReader, DefinedDataSymbol, ElementItems,
@@ -161,7 +161,9 @@ impl<'a> RelocInfoParser<'a> {
         let mut info = self.info;
         info.data_symbols = get_data_symbols(&module.data_segments, &info.symbols)?;
         if !self.has_linking_section {
-            bail!("No linking section found. Make sure that your program is compiled with `-Clink-args=--emit-relocs`.");
+            bail!(
+                "No linking section found. Make sure that your program is compiled with `-Clink-args=--emit-relocs`."
+            );
         }
         let Some(indirect_function_table) = self.indirect_function_table else {
             bail!("No indirect function table found in the reloc data");
@@ -311,7 +313,7 @@ fn reconstruct_global_symbols(reloc_info: &mut RelocInfo<'_>, module: &InputModu
                 .symbols
                 .iter()
                 .enumerate()
-                .find(|(_, &symbol_info)| {
+                .find(|&(_, &symbol_info)| {
                     let SymbolInfo::Data {
                         flags: _,
                         name: symbol_name,
@@ -345,8 +347,8 @@ fn reconstruct_global_symbols(reloc_info: &mut RelocInfo<'_>, module: &InputModu
         );
         #[cfg(debug_assertions)]
         {
-            use eyre::ensure;
             use eyre::Context;
+            use eyre::ensure;
             use wasmparser::{Operator, ValType};
 
             let global = &module.globals[global_index];
@@ -419,7 +421,7 @@ impl RelocInfo<'_> {
         for (section, relocs) in &self.relocs {
             trace!(%section, "Reloc section >>>>>>>>>>>>>>>>>>>>>>>>");
             for reloc in relocs {
-                struct InvalidRelocIndex; // TODO: replace with std::fmt::from_fn
+                struct InvalidRelocIndex; // TODO(MSRV): 1.93 replace with std::fmt::from_fn
                 impl std::fmt::Debug for InvalidRelocIndex {
                     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                         write!(f, "<invalid reloc index>")
@@ -543,7 +545,9 @@ impl RelocInfo<'_> {
                     symbol: ref symbol_def,
                 } = *symbol
                 else {
-                    bail!("Expected a data symbol as target of a MEMORY_ADDR relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a data symbol as target of a MEMORY_ADDR relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::MemoryAddr(DataDetails {
                     symbol_index,
@@ -554,7 +558,9 @@ impl RelocInfo<'_> {
             }
             TableIndexSleb | TableIndexSleb64 | TableIndexI32 | TableIndexI64 => {
                 let wasmparser::SymbolInfo::Func { flags, index, name } = *symbol else {
-                    bail!("Expected a func symbol as target of a TABLE_INDEX relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a func symbol as target of a TABLE_INDEX relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::TableIndex(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -565,7 +571,9 @@ impl RelocInfo<'_> {
             }
             TableIndexRelSleb | TableIndexRelSleb64 => {
                 let wasmparser::SymbolInfo::Func { flags, index, name } = *symbol else {
-                    bail!("Expected a func symbol as target of a TABLE_INDEX relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a func symbol as target of a TABLE_INDEX relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::RelTableIndex(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -577,7 +585,9 @@ impl RelocInfo<'_> {
             wasmparser::RelocationType::FunctionIndexLeb
             | wasmparser::RelocationType::FunctionIndexI32 => {
                 let wasmparser::SymbolInfo::Func { flags, index, name } = *symbol else {
-                    bail!("Expected a func symbol as target of a FUNCTION_INDEX relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a func symbol as target of a FUNCTION_INDEX relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::FunctionIndex(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -588,7 +598,9 @@ impl RelocInfo<'_> {
             }
             wasmparser::RelocationType::TableNumberLeb => {
                 let wasmparser::SymbolInfo::Table { flags, index, name } = *symbol else {
-                    bail!("Expected a table symbol as target of a TABLE_NUMBER relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a table symbol as target of a TABLE_NUMBER relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::TableNumber(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -600,7 +612,9 @@ impl RelocInfo<'_> {
             wasmparser::RelocationType::GlobalIndexI32
             | wasmparser::RelocationType::GlobalIndexLeb => {
                 let wasmparser::SymbolInfo::Global { flags, index, name } = *symbol else {
-                    bail!("Expected a global symbol as target of a GLOBAL_INDEX relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a global symbol as target of a GLOBAL_INDEX relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::GlobalIndex(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -611,7 +625,9 @@ impl RelocInfo<'_> {
             }
             wasmparser::RelocationType::EventIndexLeb => {
                 let wasmparser::SymbolInfo::Event { flags, index, name } = *symbol else {
-                    bail!("Expected a global symbol as target of a EVENT_INDEX relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a global symbol as target of a EVENT_INDEX relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::TagIndex(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -627,7 +643,9 @@ impl RelocInfo<'_> {
             wasmparser::RelocationType::FunctionOffsetI32
             | wasmparser::RelocationType::FunctionOffsetI64 => {
                 let wasmparser::SymbolInfo::Func { flags, index, name } = *symbol else {
-                    bail!("Expected a func symbol as target of a FUNCTION_OFFSET relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a func symbol as target of a FUNCTION_OFFSET relocation, got {symbol:?}"
+                    );
                 };
                 Ok(RelocDetails::FunctionOffset(SymbolDetails {
                     _symbol_index: symbol_index,
@@ -638,7 +656,9 @@ impl RelocInfo<'_> {
             }
             wasmparser::RelocationType::SectionOffsetI32 => {
                 let wasmparser::SymbolInfo::Section { flags, section } = *symbol else {
-                    bail!("Expected a section symbol as target of a SECTION_OFFSET relocation, got {symbol:?}");
+                    bail!(
+                        "Expected a section symbol as target of a SECTION_OFFSET relocation, got {symbol:?}"
+                    );
                 };
                 let section = section as SectionId;
                 // If the reloc points to a section with semantic context (such as data/code), we expect to relocate against a symbol,
@@ -671,7 +691,7 @@ impl RelocInfo<'_> {
         rt_base_address: Option<u64>,
         relocation: &RelocationEntry,
     ) -> Result<()> {
-        // TODO(MSRV): -1i32.cast_unsigned() since rust 1.87
+        // TODO(MSRV): 1.87 -1i32.cast_unsigned()
         let relocated = if relocation.index == (-1i32 as u32) {
             // We have found a relocation against a symbol that isn't in the symbol table.
             // This most likely means that we will miss out on correct relocations.

@@ -1,4 +1,4 @@
-use eyre::{bail, ensure, Result};
+use eyre::{Result, bail, ensure};
 use gimli::DwarfSections;
 use std::{
     collections::HashMap,
@@ -156,7 +156,7 @@ impl Deref for DwarfReader<'_> {
         self.data
     }
 }
-// TODO(MSRV): use std::fmt::from_fn
+// TODO(MSRV): use 1.93 std::fmt::from_fn
 struct DebugByte(u8);
 impl Debug for DebugByte {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -197,7 +197,7 @@ impl DwarfReader<'_> {
     }
     fn offset_of_addr(&self, ptr: *const u8) -> Option<<Self as gimli::Reader>::Offset> {
         let offset = ptr as isize - self.data.as_ptr() as isize;
-        // TODO(MSRV): diff.cast_unsigned/diff.strict_cast_unsigned
+        // TODO(MSRV): 1.87 diff.cast_unsigned/diff.strict_cast_unsigned
         if offset >= 0 && offset as usize <= gimli::Reader::len(self) {
             Some(offset as usize)
         } else {

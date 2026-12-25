@@ -8,14 +8,14 @@ description.workspace = true
 license.workspace = true
 repository.workspace = true
 # because we emit unsafe extern blocks/safe extern items
-rust-version = "1.84"
+rust-version = "1.85"
 
 [dependencies]
 base16 = "0.2.1"
-sha2 = "0.10.8"
+sha2 = "0.11"
 # for proc macro support
 quote = "1.0.36"
-syn = { version = "2.0.108", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 
 [lib]
 proc-macro = true

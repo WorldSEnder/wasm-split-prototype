@@ -10,14 +10,14 @@ use crate::{
     read::{InputFuncId, InputModule, InputOffset},
     reloc::{RelocDetails, RelocInfo, RelocTarget},
     split_point::{
+        MAIN_MODULE, OutputModuleInfo, SplitModuleIdentifier, SplitProgramInfo,
         data::{DataEmitInfo, DataSegmentEmitInfo, Fragment},
-        OutputModuleInfo, SplitModuleIdentifier, SplitProgramInfo, MAIN_MODULE,
     },
     tracing_support::perf_span,
     util::wasm_data_start,
 };
-use eyre::{bail, Context, Result};
-use wasm_encoder::{reencode::Reencode, ConstExpr, EntityType, ProducersField, ProducersSection};
+use eyre::{Context, Result, bail};
+use wasm_encoder::{ConstExpr, EntityType, ProducersField, ProducersSection, reencode::Reencode};
 use wasmparser::{Data, DataKind, ExternalKind, Operator, RelocationType, TypeRef};
 
 pub(crate) struct EmitState<'a> {

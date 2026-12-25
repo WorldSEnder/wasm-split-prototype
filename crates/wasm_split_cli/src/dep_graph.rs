@@ -3,7 +3,7 @@ use std::{
     fmt::Debug,
 };
 
-use eyre::{anyhow, bail, Result};
+use eyre::{Result, anyhow, bail};
 use tracing::field;
 use wasmparser::{FunctionBody, Operator, RelocationEntry};
 
@@ -293,6 +293,7 @@ macro_rules! emit_iter_err {
     };
 }
 
+#[rustfmt::skip] // I disagree with having extra indentation for the loop on its own line
 fn iter_data_dependencies<'m>(
     module: &'m InputModule,
 ) -> impl Iterator<Item = Result<DataDependency<'m>>> {
@@ -332,7 +333,9 @@ fn iter_data_dependencies<'m>(
                 if !(target.range.start <= reloc_file_range.start
                     && reloc_file_range.end <= target.range.end)
                 {
-                    emit_iter_err!(Err(anyhow!("Invalid relocation entry {entry:?} not fully contained inside its data symbol")))
+                    emit_iter_err!(Err(anyhow!(
+                        "Invalid relocation entry {entry:?} not fully contained inside its data symbol"
+                    )))
                 }
                 return Some(Ok(DataDependency::Reloc(target, entry)));
             }

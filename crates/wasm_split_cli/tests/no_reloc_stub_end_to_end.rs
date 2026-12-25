@@ -24,7 +24,7 @@ use wasm_encoder::{
 };
 use wasmparser::{Operator, Parser, Payload, TypeRef};
 
-use wasm_split_cli_support::{transform, CostModel, Options};
+use wasm_split_cli_support::{CostModel, Options, transform};
 
 /// Input layout (with 1 import): 0 = placeholder import, 1..=10 = padding,
 /// 11 = helper, 12 = stub, 13 = dangerous_stub, 14 = split_body, 15 = main.

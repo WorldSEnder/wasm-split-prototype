@@ -9,7 +9,7 @@ test-integrations toolchain="":
     XCARGO_REPORT_TAG=opt cargo ${1:+"$1"} test --target wasm32-unknown-unknown --workspace --config profile.test.opt-level=3
     XCARGO_REPORT_TAG=release cargo ${1:+"$1"} test --target wasm32-unknown-unknown --workspace --release
 
-test-all-integrations: (test-integrations "+stable") (test-integrations "+nightly") (test-integrations "+1.84")
+test-all-integrations: (test-integrations "+stable") (test-integrations "+nightly") (test-integrations "+1.85")
 
 test-cli:
     cargo test -p wasm_split_helpers

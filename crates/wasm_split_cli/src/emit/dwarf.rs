@@ -28,7 +28,11 @@ impl RelocTarget for DwarfRelocTarget<'_, '_> {
         // more effort to compute and keep up to date. We also need to read the current value
         // from `data` and use that to recover the function index.
         ensure!(
-            matches!(entry.ty, wasmparser::RelocationType::FunctionOffsetI32 | wasmparser::RelocationType::MemoryAddrI32),
+            matches!(
+                entry.ty,
+                wasmparser::RelocationType::FunctionOffsetI32
+                    | wasmparser::RelocationType::MemoryAddrI32
+            ),
             "expected a FUNCTION_OFFSET or MEMORY_ADDR relocation against a (private) function or data which had its symbol scrubbed, got {entry:?}",
         );
         Ok(RELOC_TO_TOMBSTONE_ADDRESS)
@@ -389,8 +393,11 @@ where
                     if i > 0 {
                         &processed_units[i - 1]
                     } else {
-                        let _ = writeln!(w, "Invalid cross-unit reference in unit {:#x} from DIE {:#x} to global DIE {:#x}: no unit found",
-                                        summary.offset.0, from.0, to.0);
+                        let _ = writeln!(
+                            w,
+                            "Invalid cross-unit reference in unit {:#x} from DIE {:#x} to global DIE {:#x}: no unit found",
+                            summary.offset.0, from.0, to.0
+                        );
                         continue;
                     }
                 }
@@ -400,8 +407,11 @@ where
             }
             let to_offset = gimli::UnitOffset(to.0 - u.offset.0);
             if u.die_offsets.binary_search(&to_offset).is_err() {
-                let _ = writeln!(w, "Invalid cross-unit reference in unit {:#x} from DIE {:#x} to global DIE {:#x}: unit at {:#x} contains no DIE {:#x}",
-                                summary.offset.0, from.0, to.0, u.offset.0, to_offset.0);
+                let _ = writeln!(
+                    w,
+                    "Invalid cross-unit reference in unit {:#x} from DIE {:#x} to global DIE {:#x}: unit at {:#x} contains no DIE {:#x}",
+                    summary.offset.0, from.0, to.0, u.offset.0, to_offset.0
+                );
             }
         }
     };
