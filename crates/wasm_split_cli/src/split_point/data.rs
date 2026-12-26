@@ -1,6 +1,7 @@
 use std::{collections::HashMap, ops::Range};
 
-use eyre::Result;
+use eyre::{Context, Result};
+use rayon::slice::ParallelSliceMut;
 use tracing::{trace, warn};
 use wasmparser::{DataKind, DefinedDataSymbol, SegmentFlags, SymbolInfo};
 
@@ -100,8 +101,6 @@ pub enum DataSegmentEmitInfo {
         base_address: u64,
         // the output segments are formed by concatenating runs of these ranges
         ranges: Vec<LateDataRange>,
-        // symbol index -> (index in 'ranges', offset in range)
-        range_lookup: HashMap<usize, (usize, u64)>,
         emit_order: Vec<usize>,
     },
 }
@@ -109,6 +108,8 @@ pub enum DataSegmentEmitInfo {
 #[derive(Default, Debug)]
 pub struct DataEmitInfo {
     pub per_segment: Vec<DataSegmentEmitInfo>,
+    // symbol index -> index in the `ranges` of the symbol's segment
+    range_lookup: Vec<Option<u32>>,
 }
 
 impl OutputModuleInfo {
@@ -146,8 +147,6 @@ impl DataEmitInfo {
             FromInputOnlyInMain,
             Ranges {
                 ranges: Vec<LateDataRange>,
-                // symbol -> (index in ranges, offset in range)
-                range_lookup: HashMap<usize, (usize, u64)>,
                 base_address: u64,
             },
         }
@@ -231,7 +230,6 @@ impl DataEmitInfo {
                     let address = extent.start;
                     DataSegmentAnalysis::Ranges {
                         ranges: vec![],
-                        range_lookup: HashMap::new(),
                         base_address: address,
                     }
                 }
@@ -328,7 +326,7 @@ impl DataEmitInfo {
         // Symbols starting at the same offset are ordered longest first, so that a range always
         // begins with the symbol that extends furthest. All keys are unique by the inclusion of
         // the symbol index.
-        included_symbols.sort_unstable_by_key(|&(_, sym_index, ref def_data)| {
+        included_symbols.par_sort_unstable_by_key(|&(_, sym_index, ref def_data)| {
             (
                 def_data.index,
                 def_data.offset,
@@ -336,14 +334,10 @@ impl DataEmitInfo {
                 sym_index,
             )
         });
+        let mut range_lookup = vec![None; input_module.reloc_info.symbols.len()];
         for (module_index, symbol_index, def_data) in included_symbols {
             let segment_index = def_data.index as usize;
-            let DataSegmentAnalysis::Ranges {
-                ranges,
-                range_lookup,
-                ..
-            } = &mut per_segment[segment_index]
-            else {
+            let DataSegmentAnalysis::Ranges { ranges, .. } = &mut per_segment[segment_index] else {
                 // filtered above. Passive and TLS segments are copied to every module.
                 unreachable!(
                     "data symbol in passive range should not have gotted included in this pass"
@@ -374,7 +368,6 @@ impl DataEmitInfo {
             data_align = data_align.min(1 << data_len.trailing_zeros());
 
             let mut has_merged = false;
-            let range_idx = ranges.len();
             if let Some(back) = ranges.last_mut() {
                 let has_overlap = data_offset < back.input_range.end;
                 if has_overlap {
@@ -383,8 +376,6 @@ impl DataEmitInfo {
                         back.input_range.start <= data_offset,
                         "overlapping range goes backwards"
                     );
-                    let range_offset = data_offset - back.input_range.start;
-                    let range_idx = range_idx - 1; // back of ranges
 
                     has_merged = true;
                     // Contained symbols (struct fields or merged string suffixes) cannot be
@@ -405,7 +396,6 @@ impl DataEmitInfo {
                     // happens to be the module currently chosen: its splits are needed too.
                     back.needed_by
                         .also_in(&program_info.output_modules[module_index].0);
-                    range_lookup.insert(symbol_index, (range_idx, range_offset));
                 }
             }
             if !has_merged {
@@ -416,8 +406,11 @@ impl DataEmitInfo {
                     data_align,
                     segment_offset: u64::MAX, // filled in later
                 });
-                range_lookup.insert(symbol_index, (range_idx, 0));
             }
+            // The symbol was either merged into the last range or has started a new one.
+            let range_idx = u32::try_from(ranges.len() - 1)
+                .with_context(|| format!("too many data ranges in segment {segment_index}"))?;
+            range_lookup[symbol_index] = Some(range_idx);
         }
         // Derive placement from `needed_by` once all owners are known.
         for segment in &mut per_segment {
@@ -445,7 +438,6 @@ impl DataEmitInfo {
                 }
                 DataSegmentAnalysis::Ranges {
                     mut ranges,
-                    range_lookup,
                     base_address,
                 } => {
                     let input_len = wasm_data_len(&input_module.data_segments[segment_index]);
@@ -476,7 +468,6 @@ impl DataEmitInfo {
                             DataSegmentEmitInfo::Ranges {
                                 ranges,
                                 base_address,
-                                range_lookup,
                                 emit_order,
                             }
                         }
@@ -484,7 +475,10 @@ impl DataEmitInfo {
                 }
             })
             .collect::<Vec<_>>();
-        Ok(Self { per_segment })
+        Ok(Self {
+            per_segment,
+            range_lookup,
+        })
     }
     pub fn find_relocated_address(
         &self,
@@ -499,17 +493,17 @@ impl DataEmitInfo {
         let DataSegmentEmitInfo::Ranges {
             ranges,
             base_address,
-            range_lookup,
             ..
         } = &self.per_segment[segment_idx]
         else {
             // If just copied, then its not relocated
             return Ok(None);
         };
-        let Some(&(range_index, offset_in_range)) = range_lookup.get(&symbol_index) else {
+        let Some(range_index) = self.range_lookup[symbol_index] else {
             return Err(());
         };
-        let range = &ranges[range_index];
+        let range = &ranges[range_index as usize];
+        let offset_in_range = u64::from(data.offset) - range.input_range.start;
         Ok(Some(base_address + range.segment_offset + offset_in_range))
     }
 

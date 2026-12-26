@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 
-use crate::dep_graph::{DepGraph, DepNode};
-use crate::graph_utils::tarjan_scc::{SccEvent, SccId, TarjanSccResult};
+use crate::dep_graph::{DepGraph, DepNode, NodeId, NodeIds};
+use crate::graph_utils::tarjan_scc::{SccId, SccSearch};
 use crate::options::CostModel;
 use crate::read::{ExportId, ImportId, InputFuncId, InputModule};
 use crate::tracing_support::perf_span;
+use crate::util::exponential_partition_point;
 use eyre::{Result, anyhow, bail};
 use fixedbitset::FixedBitSet;
 use lazy_static::lazy_static;
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use regex::Regex;
 use tracing::{field, trace, warn};
 use wasmparser::TypeRef;
@@ -110,14 +112,24 @@ pub fn get_split_points(module: &InputModule) -> Result<Vec<SplitPoint>> {
 
 #[derive(Debug, Default)]
 pub struct OutputModuleInfo {
-    pub included_symbols: HashSet<DepNode>,
-    pub used_shared_deps: HashSet<DepNode>,
+    /// Sorted, see [`Self::includes`].
+    pub included_symbols: Vec<DepNode>,
+    /// Sorted, see [`Self::uses_shared`].
+    pub used_shared_deps: Vec<DepNode>,
     pub is_empty: bool,
     // a map segment_index -> fragments in this module, filled in by DataEmitInfo
     pub data_fragments: HashMap<usize, Vec<data::Fragment>>,
 }
 
 impl OutputModuleInfo {
+    pub fn includes(&self, symbol: &DepNode) -> bool {
+        self.included_symbols.binary_search(symbol).is_ok()
+    }
+
+    pub fn uses_shared(&self, symbol: &DepNode) -> bool {
+        self.used_shared_deps.binary_search(symbol).is_ok()
+    }
+
     pub fn print(&self, module_name: &str, module: &InputModule) {
         print_deps(module_name, module, &self.included_symbols);
     }
@@ -127,7 +139,7 @@ pub fn trace_enabled(verbose: bool) -> bool {
     verbose && tracing::event_enabled!(tracing::Level::TRACE)
 }
 
-fn print_deps(module_name: &str, module: &InputModule, reachable: &HashSet<DepNode>) {
+fn print_deps(module_name: &str, module: &InputModule, reachable: &[DepNode]) {
     let format_dep = |dep: &DepNode| match dep {
         DepNode::Function(index) => {
             let name = module.names.functions.get(index);
@@ -353,6 +365,32 @@ impl SplitModuleIdentifier {
     }
 }
 
+/// The index of the output module that includes a symbol, for all symbols of the input.
+#[derive(Debug, Default)]
+pub struct SymbolOutputModules {
+    ids: NodeIds,
+    /// Indexes into [`SplitProgramInfo::output_modules`], indexed by [`NodeId`].
+    modules: Vec<u32>,
+}
+
+impl SymbolOutputModules {
+    const NOT_INCLUDED: u32 = u32::MAX;
+
+    fn new(ids: NodeIds) -> Self {
+        let modules = vec![Self::NOT_INCLUDED; ids.count()];
+        Self { ids, modules }
+    }
+
+    fn set(&mut self, symbol: DepNode, output_module: usize) {
+        self.modules[self.ids.id(symbol) as usize] = output_module as u32;
+    }
+
+    pub fn get(&self, symbol: DepNode) -> Option<usize> {
+        let output_module = self.modules[self.ids.get(symbol)? as usize];
+        (output_module != Self::NOT_INCLUDED).then_some(output_module as usize)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SplitProgramInfo {
     pub output_modules: Vec<(SplitModuleIdentifier, OutputModuleInfo)>,
@@ -361,7 +399,7 @@ pub struct SplitProgramInfo {
     pub split_point_exports: HashSet<InputFuncId>,
 
     pub shared_deps: HashSet<DepNode>,
-    pub symbol_output_module: HashMap<DepNode, usize>,
+    pub symbol_output_module: SymbolOutputModules,
     /// A pseudo-unique identifier for the input file and options.
     /// We get better detection if this differs between compilations, but it should be derived from
     /// the input deterministically. Options can (and should) influence this if they lead to different
@@ -402,81 +440,142 @@ impl SplitProgramInfo {
     }
 }
 
+/// A small number for a [`SplitModuleIdentifier`], see [`Palette`].
+type Color = u32;
+
+/// Numbers the distinct modules that symbols end up in.
+///
+/// Almost all symbols share their module with many others, so comparing and combining these
+/// numbers replaces most of the work on the sets of splits.
+struct Palette {
+    modules: Vec<SplitModuleIdentifier>,
+    colors: HashMap<SplitModuleIdentifier, Color>,
+    mixed: HashMap<(Color, Color), Color>,
+}
+
+impl Palette {
+    /// Not needed by any module.
+    const NONE: Color = Color::MAX;
+    const MAIN: Color = 0;
+
+    fn new() -> Self {
+        let main = SplitModuleIdentifier::Main;
+        Self {
+            modules: vec![main.clone()],
+            colors: HashMap::from([(main, Self::MAIN)]),
+            mixed: HashMap::new(),
+        }
+    }
+
+    fn color_of(&mut self, module: SplitModuleIdentifier) -> Color {
+        *self.colors.entry(module).or_insert_with_key(|module| {
+            self.modules.push(module.clone());
+            (self.modules.len() - 1) as Color
+        })
+    }
+
+    /// The color of symbols that are needed by the modules of both colors.
+    fn mix(&mut self, a: Color, b: Color) -> Color {
+        if a == b {
+            return a;
+        }
+        if a == Self::MAIN || b == Self::MAIN {
+            return Self::MAIN;
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&mixed) = self.mixed.get(&key) {
+            return mixed;
+        }
+        let mut module = self.modules[a as usize].clone();
+        module.also_in(&self.modules[b as usize]);
+        let mixed = self.color_of(module);
+        self.mixed.insert(key, mixed);
+        mixed
+    }
+}
+
 struct DepGraphAnalysis<'g> {
     dep_graph: &'g DepGraph,
-    wbg_rooting_deps: &'g HashSet<DepNode>,
-    scc_searcher: TarjanSccResult,
-    scc_root_colors: HashMap<SccId, SplitModuleIdentifier>,
-}
-
-struct DepGraphPainter<It> {
-    scc_events: It,
-    scc_colors: HashMap<SccId, SplitModuleIdentifier>,
-    color: SplitModuleIdentifier,
-}
-
-fn color_all<It, T>(
-    color_map: &mut HashMap<T, SplitModuleIdentifier>,
-    roots: It,
-    color: SplitModuleIdentifier,
-) where
-    It: IntoIterator<Item = T>,
-    T: Eq + std::hash::Hash,
-{
-    for root in roots {
-        color_map
-            .entry(root)
-            .and_modify(|module| module.also_in(&color))
-            .or_insert(color.clone());
-    }
+    wbg_rooting_deps: &'g [NodeId],
+    scc_search: SccSearch<'g>,
+    /// Indexed by [`SccId`]. Incomplete until [`Self::paint`] passes each color on to all
+    /// dependencies.
+    scc_colors: Vec<Color>,
+    palette: Palette,
 }
 
 impl<'g> DepGraphAnalysis<'g> {
-    fn new(dep_graph: &'g DepGraph, wbg_rooting_deps: &'g HashSet<DepNode>) -> Self {
+    fn new(dep_graph: &'g DepGraph, wbg_rooting_deps: &'g [NodeId]) -> Self {
         Self {
             dep_graph,
             wbg_rooting_deps,
-            scc_searcher: TarjanSccResult::new(),
-            scc_root_colors: HashMap::new(),
+            scc_search: SccSearch::new(dep_graph),
+            scc_colors: vec![],
+            palette: Palette::new(),
         }
     }
-    fn explore(&mut self, roots: HashSet<DepNode>, color: SplitModuleIdentifier) {
-        let scc_roots = self
-            .scc_searcher
-            .explore(&roots, self.dep_graph, self.wbg_rooting_deps);
-        color_all(&mut self.scc_root_colors, scc_roots, color);
-    }
-    fn into_painter(self) -> DepGraphPainter<impl Iterator<Item = SccEvent>> {
-        let topsort = self.scc_searcher.into_topsort();
-        DepGraphPainter {
-            scc_events: topsort.into_iter().rev(),
-            scc_colors: self.scc_root_colors,
-            color: SplitModuleIdentifier::Main,
-        }
-    }
-}
 
-impl<It: Iterator<Item = SccEvent>> DepGraphPainter<It> {
-    fn next(&mut self) -> Option<(DepNode, &SplitModuleIdentifier)> {
-        loop {
-            match self.scc_events.next()? {
-                SccEvent::Next {
-                    this,
-                    out_edges,
-                    marked_for_main,
-                } => {
-                    self.color = self.scc_colors.remove(&this).unwrap();
-                    if marked_for_main {
-                        self.color = SplitModuleIdentifier::Main;
+    fn explore(&mut self, roots: HashSet<DepNode>, color: SplitModuleIdentifier) -> Result<()> {
+        let color = self.palette.color_of(color);
+        for root in roots {
+            let Some(id) = self.dep_graph.ids.get(root) else {
+                bail!("Invalid root {root:?}, index out of range");
+            };
+            let scc = self.scc_search.explore(id);
+            // The components found just now are all reachable from this root.
+            self.scc_colors
+                .resize(self.scc_search.component_count(), color);
+            let scc_color = &mut self.scc_colors[scc as usize];
+            *scc_color = self.palette.mix(*scc_color, color);
+        }
+        Ok(())
+    }
+
+    /// Returns the color of every node, and the modules of all colors.
+    fn paint(self) -> (Vec<Color>, Vec<SplitModuleIdentifier>) {
+        let Self {
+            dep_graph,
+            wbg_rooting_deps,
+            scc_search,
+            mut scc_colors,
+            mut palette,
+        } = self;
+        let mut node_colors = vec![Palette::NONE; dep_graph.ids.count()];
+        // In this order, everything that depends on a component comes before it.
+        for scc in (0..scc_search.component_count() as SccId).rev() {
+            let members = scc_search.members_of(scc);
+            let mut color = scc_colors[scc as usize];
+            if members
+                .iter()
+                .any(|&node| depends_on_any(dep_graph, node, wbg_rooting_deps))
+            {
+                color = Palette::MAIN;
+            }
+            for &node in members {
+                node_colors[node as usize] = color;
+                for &dependency in dep_graph.dependencies(node) {
+                    let dep_scc = scc_search
+                        .component_of(dependency)
+                        .expect("dependencies are explored along with their dependents");
+                    if dep_scc != scc {
+                        let dep_color = &mut scc_colors[dep_scc as usize];
+                        *dep_color = palette.mix(*dep_color, color);
                     }
-                    color_all(&mut self.scc_colors, out_edges, self.color.clone());
-                }
-                SccEvent::Member { node } => {
-                    return Some((node, &self.color));
                 }
             }
         }
+        (node_colors, palette.modules)
     }
+}
+
+/// `others` must be sorted.
+fn depends_on_any(dep_graph: &DepGraph, node: NodeId, others: &[NodeId]) -> bool {
+    let mut dependencies = dep_graph.dependencies(node);
+    others.iter().any(|other| {
+        let skipped = exponential_partition_point(dependencies, |dependency| dependency < other);
+        dependencies = &dependencies[skipped..];
+        dependencies.first() == Some(other)
+    })
 }
 
 pub fn compute_split_modules(
@@ -484,6 +583,7 @@ pub fn compute_split_modules(
     dep_graph: &DepGraph,
     split_points: Vec<SplitPoint>,
     cost_model: &CostModel,
+    canary_hasher: Option<DefaultHasher>,
 ) -> Result<SplitProgramInfo> {
     let split_span = perf_span!("compute splits", module_count = field::Empty);
     let _perf_span = split_span.enter();
@@ -499,13 +599,13 @@ pub fn compute_split_modules(
         .iter()
         .map(|split_point| (split_point.import_func, split_point.export_func))
         .collect();
-    let split_point_imports: HashSet<_> = split_func_map
-        .keys()
-        .map(|&import| DepNode::Function(import))
-        .collect();
 
-    let wbg_rooting_deps = wbg_rooting_funs(dep_graph, module);
-    let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps);
+    let ids = dep_graph.ids;
+    let mut wbg_rooting_deps: Vec<_> = wbg_rooting_funs(dep_graph, module)
+        .into_iter()
+        .map(|dep| ids.id(dep))
+        .collect();
+    wbg_rooting_deps.sort_unstable();
 
     // Determine reachable symbols (excluding main module symbols) for each
     // split module. Symbols may be reachable from more than one split module;
@@ -513,7 +613,8 @@ pub fn compute_split_modules(
     let perf_span = perf_span!("explore module", module = "<main>");
     let perf_span = perf_span.enter();
     let main_roots = get_main_module_roots(module, &split_points);
-    graph_analysis.explore(main_roots, SplitModuleIdentifier::Main);
+    let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps);
+    graph_analysis.explore(main_roots, SplitModuleIdentifier::Main)?;
     perf_span.exit();
 
     let mut program_info = SplitProgramInfo::default();
@@ -525,25 +626,32 @@ pub fn compute_split_modules(
             index: module_index,
         };
         program_info.split_names.push(module_name.clone());
-        graph_analysis.explore(roots, color);
+        graph_analysis.explore(roots, color)?;
     }
 
     // We "paint" each dependency with the modules it must be loaded in, then put them into that module
     // accordingly.
     let perf_span = perf_span!("paint dep nodes");
     let perf_span = perf_span.enter();
-    let mut painter = graph_analysis.into_painter();
-    let mut split_module_contents = HashMap::<SplitModuleIdentifier, OutputModuleInfo>::new();
-    while let Some((node, color)) = painter.next() {
-        if split_point_imports.contains(&node) {
-            continue;
-        }
-        let module = match split_module_contents.get_mut(color) {
-            Some(module) => module,
-            None => split_module_contents.entry(color.clone()).or_default(),
-        };
-        module.included_symbols.insert(node);
+    let (mut node_colors, modules) = graph_analysis.paint();
+    for &import in split_func_map.keys() {
+        node_colors[ids.id(DepNode::Function(import)) as usize] = Palette::NONE;
     }
+    let mut contents_by_color: Vec<OutputModuleInfo> = Vec::new();
+    contents_by_color.resize_with(modules.len(), Default::default);
+    // Ids have the same order as the nodes, so this leaves the symbols of each module sorted.
+    for (id, &color) in node_colors.iter().enumerate() {
+        if color != Palette::NONE {
+            contents_by_color[color as usize]
+                .included_symbols
+                .push(ids.node(id as NodeId));
+        }
+    }
+    let mut split_module_contents: HashMap<SplitModuleIdentifier, OutputModuleInfo> = modules
+        .into_iter()
+        .zip(contents_by_color)
+        .filter(|(_, contents)| !contents.included_symbols.is_empty())
+        .collect();
     perf_span.exit();
     // Merge shared chunks before deciding imports, so every later step sees the merged
     // modules.
@@ -553,52 +661,13 @@ pub fn compute_split_modules(
             let DepNode::Function(func_id) = *node else {
                 continue;
             };
-            if dep_graph
-                .get(node)
-                .is_some_and(|deps| !deps.is_disjoint(&wbg_rooting_deps))
-            {
+            if depends_on_any(dep_graph, ids.id(*node), &wbg_rooting_deps) {
                 program_info.needs_shim_in_main.insert(func_id);
             }
         }
     }
 
-    // Now, check for each module which of its dependencies it needs to import from some other module.
-    for (name, out_module) in split_module_contents.iter_mut() {
-        let perf_span = perf_span!("discover shared deps", module = ?name);
-        let _perf_span = perf_span.enter();
-        let needed_symbols = out_module
-            .included_symbols
-            .iter()
-            .filter_map(|dep| dep_graph.get(dep))
-            .flatten()
-            .cloned()
-            // We share two symbols always:
-            // - memory 0 since no relocations for memories exist, and this is our main memory
-            // - the indirect function table. We could track the need for this via usages of `TableIndex` relocations (and some other uses),
-            //   but this almost always will be needed, anyway, so the analysis would be expensive for little optimization gain.
-            //   Instead, we decide on imports of the indirect function table per module, but always export it (from the main module).
-            .chain([module.main_memory(), module.indirect_function_table()]);
-        for mut dep_to_check in needed_symbols {
-            if let DepNode::Function(called_func_id) = &mut dep_to_check {
-                // dependencies on module-entries are converted to their exposed impl
-                if let Some(mapped_func_id) = split_func_map.get(called_func_id) {
-                    *called_func_id = *mapped_func_id;
-                }
-            }
-            let in_other_module = !out_module.included_symbols.contains(&dep_to_check);
-            if !in_other_module {
-                continue;
-            }
-            // data symbols need no tracking for sharing, as long as they are defined
-            // when needed, as they don't need to be imported or shimmed.
-            if let DepNode::DataSymbol(_) = dep_to_check {
-                continue;
-            }
-            out_module.used_shared_deps.insert(dep_to_check);
-            program_info.shared_deps.insert(dep_to_check);
-        }
-    }
-    // Then, guarantee that we have a module for each declared on in the code (so that it doesn't get lost during emit).
+    // Guarantee that we have a module for each declared on in the code (so that it doesn't get lost during emit).
     for (index, _) in split_points_by_module.iter().enumerate() {
         split_module_contents
             .entry(SplitModuleIdentifier::Split { index })
@@ -616,16 +685,6 @@ pub fn compute_split_modules(
             });
     }
 
-    for split_point in &split_points {
-        program_info
-            .shared_deps
-            .insert(DepNode::Function(split_point.export_func));
-        program_info
-            .split_point_exports
-            .insert(split_point.export_func);
-    }
-    program_info.split_points = split_points;
-
     program_info.output_modules = split_module_contents.into_iter().collect();
     // We sort by split module here to get a stable assignment from split->output index
     // An unstable sort is sufficient, no two keys compare equal.
@@ -636,14 +695,70 @@ pub fn compute_split_modules(
 
     let perf_span = perf_span!("build reverse lookup");
     let perf_span = perf_span.enter();
+    let mut symbol_output_module = SymbolOutputModules::new(ids);
     for (output_index, (_, info)) in program_info.output_modules.iter().enumerate() {
         for &symbol in info.included_symbols.iter() {
-            program_info
-                .symbol_output_module
-                .insert(symbol, output_index);
+            symbol_output_module.set(symbol, output_index);
         }
     }
     perf_span.exit();
+
+    // Now, check for each module which of its dependencies it needs to import from some other module.
+    let perf_span = perf_span!("discover shared deps");
+    let perf_span = perf_span.enter();
+    let output_modules = program_info.output_modules.par_iter_mut().enumerate();
+    output_modules.for_each(|(output_index, (_, out_module))| {
+        if out_module.is_empty {
+            return;
+        }
+        let needed_symbols = out_module
+            .included_symbols
+            .iter()
+            .flat_map(|dep| dep_graph.dependencies(ids.id(*dep)))
+            .map(|&dep| ids.node(dep))
+            // We share two symbols always:
+            // - memory 0 since no relocations for memories exist, and this is our main memory
+            // - the indirect function table. We could track the need for this via usages of `TableIndex` relocations (and some other uses),
+            //   but this almost always will be needed, anyway, so the analysis would be expensive for little optimization gain.
+            //   Instead, we decide on imports of the indirect function table per module, but always export it (from the main module).
+            .chain([module.main_memory(), module.indirect_function_table()]);
+        for mut dep_to_check in needed_symbols {
+            if let DepNode::Function(called_func_id) = &mut dep_to_check {
+                // dependencies on module-entries are converted to their exposed impl
+                if let Some(mapped_func_id) = split_func_map.get(called_func_id) {
+                    *called_func_id = *mapped_func_id;
+                }
+            }
+            // data symbols need no tracking for sharing, as long as they are defined
+            // when needed, as they don't need to be imported or shimmed.
+            if let DepNode::DataSymbol(_) = dep_to_check {
+                continue;
+            }
+            let in_other_module = symbol_output_module.get(dep_to_check) != Some(output_index);
+            if in_other_module {
+                out_module.used_shared_deps.push(dep_to_check);
+            }
+        }
+        out_module.used_shared_deps.sort_unstable();
+        out_module.used_shared_deps.dedup();
+    });
+    for (_, out_module) in &program_info.output_modules {
+        program_info
+            .shared_deps
+            .extend(&out_module.used_shared_deps);
+    }
+    perf_span.exit();
+    program_info.symbol_output_module = symbol_output_module;
+
+    for split_point in &split_points {
+        program_info
+            .shared_deps
+            .insert(DepNode::Function(split_point.export_func));
+        program_info
+            .split_point_exports
+            .insert(split_point.export_func);
+    }
+    program_info.split_points = split_points;
 
     let perf_span = perf_span!("data symbols");
     let perf_span = perf_span.enter();
@@ -660,14 +775,7 @@ pub fn compute_split_modules(
     }
     perf_span.exit();
 
-    program_info.canary_export_name = if module.options.debug_assertions {
-        // This exact implementation can differ between different compilations of the CLI, specifically
-        // between rust versions. That is fine and intended.
-        let perf_span = perf_span!("canary fingerprint");
-        let _perf_span = perf_span.enter();
-        let mut hasher = DefaultHasher::new();
-        hasher.write(env!("CARGO_PKG_VERSION").as_bytes()); // TODO: hasher.write_str(_) once that's stabilized
-        hasher.write(module.raw);
+    program_info.canary_export_name = if let Some(hasher) = canary_hasher {
         // once options impact the output module, these should be hashed too
         // TODO: hash outcome of merge for the canary to be differential against cost models.
         format!("__canary_{:x}", hasher.finish())
@@ -676,6 +784,21 @@ pub fn compute_split_modules(
         "[canary disabled]".to_string()
     };
     Ok(program_info)
+}
+
+/// The fingerprint of the input for the canary, or `None` if there is no canary.
+pub fn canary_hasher(module: &InputModule) -> Option<DefaultHasher> {
+    if !module.options.debug_assertions {
+        return None;
+    }
+    // This exact implementation can differ between different compilations of the CLI, specifically
+    // between rust versions. That is fine and intended.
+    let perf_span = perf_span!("canary fingerprint");
+    let _perf_span = perf_span.enter();
+    let mut hasher = DefaultHasher::new();
+    hasher.write(env!("CARGO_PKG_VERSION").as_bytes()); // TODO: hasher.write_str(_) once that's stabilized
+    hasher.write(module.raw);
+    Some(hasher)
 }
 
 fn module_defines_anything(
@@ -689,4 +812,24 @@ fn module_defines_anything(
         _ => false,
     });
     defines_function || data.emits_data_in(input_module, output_module_index, info)
+}
+
+#[cfg(test)]
+#[test]
+fn test_missing_root_is_an_error() {
+    let graph = DepGraph::of_functions(1, &[]);
+    let mut analysis = DepGraphAnalysis::new(&graph, &[]);
+    let mut explore = |root| analysis.explore(HashSet::from([root]), SplitModuleIdentifier::Main);
+    assert!(explore(DepNode::Function(0)).is_ok());
+    assert!(explore(DepNode::Function(1)).is_err());
+    assert!(explore(DepNode::Table(0)).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn test_missing_symbol_is_in_no_output_module() {
+    let mut output_modules = SymbolOutputModules::new(DepGraph::of_functions(2, &[]).ids);
+    output_modules.set(DepNode::Function(0), 3);
+    let modules = [0, 1, 2].map(|func| output_modules.get(DepNode::Function(func)));
+    assert_eq!(modules, [Some(3), None, None]);
 }
