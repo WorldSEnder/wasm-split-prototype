@@ -99,13 +99,12 @@ impl NodeIds {
 pub struct DepGraph {
     pub ids: NodeIds,
     /// The dependencies of node `id` are at `starts[id]..starts[id + 1]` in `targets`.
-    starts: Vec<u32>,
+    starts: Vec<usize>,
     targets: Vec<NodeId>,
 }
 
 impl DepGraph {
     fn new(ids: NodeIds, edges: Vec<(NodeId, NodeId)>) -> Self {
-        assert!(u32::try_from(edges.len()).is_ok(), "too many dependencies");
         // Group the edges by their origin with a counting sort.
         let mut starts = vec![0; ids.count() + 1];
         for &(from, _) in &edges {
@@ -114,28 +113,30 @@ impl DepGraph {
         for id in 0..ids.count() {
             starts[id + 1] += starts[id];
         }
-        let mut next = starts.clone();
+        // This moves each start to the end of its group, which is where the next group starts.
         let mut targets = vec![0; edges.len()];
         for (from, to) in edges {
-            let slot = &mut next[from as usize];
-            targets[*slot as usize] = to;
+            let slot = &mut starts[from as usize];
+            targets[*slot] = to;
             *slot += 1;
         }
         // Then sort each group and move it to the front, without the duplicates.
         let mut kept = 0;
-        for id in 0..ids.count() {
-            let group = starts[id] as usize..next[id] as usize;
+        let mut group_start = 0;
+        for start in &mut starts[..ids.count()] {
+            let group = group_start..*start;
+            group_start = group.end;
             targets[group.clone()].sort_unstable();
-            starts[id] = kept as u32;
+            *start = kept;
             for index in group {
                 let target = targets[index];
-                if kept == starts[id] as usize || targets[kept - 1] != target {
+                if kept == *start || targets[kept - 1] != target {
                     targets[kept] = target;
                     kept += 1;
                 }
             }
         }
-        starts[ids.count()] = kept as u32;
+        starts[ids.count()] = kept;
         targets.truncate(kept);
         Self {
             ids,
@@ -147,7 +148,7 @@ impl DepGraph {
     /// The direct dependencies of a node, sorted and without duplicates.
     pub fn dependencies(&self, id: NodeId) -> &[NodeId] {
         let id = id as usize;
-        &self.targets[self.starts[id] as usize..self.starts[id + 1] as usize]
+        &self.targets[self.starts[id]..self.starts[id + 1]]
     }
 
     /// A graph of functions, for testing.

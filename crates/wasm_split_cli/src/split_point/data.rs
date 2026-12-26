@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use eyre::Result;
+use eyre::{Context, Result};
 use rayon::slice::ParallelSliceMut;
 use tracing::{trace, warn};
 use wasmparser::{DataKind, DefinedDataSymbol, SegmentFlags, SymbolInfo};
@@ -108,9 +108,8 @@ pub enum DataSegmentEmitInfo {
 #[derive(Default, Debug)]
 pub struct DataEmitInfo {
     pub per_segment: Vec<DataSegmentEmitInfo>,
-    // symbol index -> (index in the `ranges` of the symbol's segment, offset in range)
-    // Both are smaller than 2^32, as the input counts symbols and data offsets with 32 bits.
-    range_lookup: Vec<Option<(u32, u32)>>,
+    // symbol index -> index in the `ranges` of the symbol's segment
+    range_lookup: Vec<Option<u32>>,
 }
 
 impl OutputModuleInfo {
@@ -369,7 +368,6 @@ impl DataEmitInfo {
             data_align = data_align.min(1 << data_len.trailing_zeros());
 
             let mut has_merged = false;
-            let range_idx = ranges.len();
             if let Some(back) = ranges.last_mut() {
                 let has_overlap = data_offset < back.input_range.end;
                 if has_overlap {
@@ -378,8 +376,6 @@ impl DataEmitInfo {
                         back.input_range.start <= data_offset,
                         "overlapping range goes backwards"
                     );
-                    let range_offset = data_offset - back.input_range.start;
-                    let range_idx = range_idx - 1; // back of ranges
 
                     has_merged = true;
                     // Contained symbols (struct fields or merged string suffixes) cannot be
@@ -400,7 +396,6 @@ impl DataEmitInfo {
                     // happens to be the module currently chosen: its splits are needed too.
                     back.needed_by
                         .also_in(&program_info.output_modules[module_index].0);
-                    range_lookup[symbol_index] = Some((range_idx as u32, range_offset as u32));
                 }
             }
             if !has_merged {
@@ -411,8 +406,11 @@ impl DataEmitInfo {
                     data_align,
                     segment_offset: u64::MAX, // filled in later
                 });
-                range_lookup[symbol_index] = Some((range_idx as u32, 0));
             }
+            // The symbol was either merged into the last range or has started a new one.
+            let range_idx = u32::try_from(ranges.len() - 1)
+                .with_context(|| format!("too many data ranges in segment {segment_index}"))?;
+            range_lookup[symbol_index] = Some(range_idx);
         }
         // Derive placement from `needed_by` once all owners are known.
         for segment in &mut per_segment {
@@ -501,13 +499,12 @@ impl DataEmitInfo {
             // If just copied, then its not relocated
             return Ok(None);
         };
-        let Some((range_index, offset_in_range)) = self.range_lookup[symbol_index] else {
+        let Some(range_index) = self.range_lookup[symbol_index] else {
             return Err(());
         };
         let range = &ranges[range_index as usize];
-        Ok(Some(
-            base_address + range.segment_offset + u64::from(offset_in_range),
-        ))
+        let offset_in_range = u64::from(data.offset) - range.input_range.start;
+        Ok(Some(base_address + range.segment_offset + offset_in_range))
     }
 
     pub fn emits_data_in(
