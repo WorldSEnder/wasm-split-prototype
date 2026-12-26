@@ -67,30 +67,22 @@ struct Group {
     members: Vec<SplitModuleIdentifier>,
 }
 
-/// [`CostModel::Binary`] with both parameters as `f64`.
+/// [`CostModel::Binary`], prepared for computing the cost of many groups.
 struct ExpectedCost {
     request_cost: f64,
-    load_probability: f64,
-}
-
-impl ExpectedCost {
-    fn load_chance(&self, splits: usize) -> f64 {
-        // cap out at splits == i32::MAX, which most likely corresponds to probability 0. or 1. up to floating precision
-        1.0 - (1.0 - self.load_probability).powi(splits.min(i32::MAX as usize) as i32)
-    }
-}
-
-/// An [`ExpectedCost`] with the load chances for up to a number of splits precomputed.
-struct CostTable {
-    request_cost: f64,
+    /// The chance that a chunk gets loaded, indexed by the number of splits that need it.
     load_chances: Vec<f64>,
 }
 
-impl CostTable {
-    fn new(cost: &ExpectedCost, max_splits: usize) -> Self {
+impl ExpectedCost {
+    fn new(cost: BernoulliCost, max_splits: usize) -> Self {
+        let load_chance = |splits: usize| {
+            // cap out at splits == i32::MAX, which most likely corresponds to probability 0. or 1. up to floating precision
+            1.0 - (1.0 - cost.load_probability).powi(splits.min(i32::MAX as usize) as i32)
+        };
         Self {
-            request_cost: cost.request_cost,
-            load_chances: (0..=max_splits).map(|n| cost.load_chance(n)).collect(),
+            request_cost: cost.request_cost as f64,
+            load_chances: (0..=max_splits).map(load_chance).collect(),
         }
     }
 
@@ -128,7 +120,7 @@ impl CostTable {
     }
 }
 
-/// What [`CostTable::max_saving`] needs to know about a group. Merging compares every small
+/// What [`ExpectedCost::max_saving`] needs to know about a group. Merging compares every small
 /// chunk with all others, which is much faster if these numbers are next to each other.
 struct Summary {
     index: usize,
@@ -142,8 +134,6 @@ struct Summary {
 /// groups are left empty.
 fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
     let mut alive: Vec<bool> = vec![true; groups.len()];
-    let max_splits = groups.iter().map(|g| g.splits.len()).max().unwrap_or(0);
-    let cost = CostTable::new(cost, max_splits);
     // The remaining chunks, in ascending order of their index.
     let mut chunks: Vec<Summary> = (1..groups.len())
         .map(|g| cost.summary(g, &groups[g]))
@@ -210,19 +200,12 @@ pub fn merge_chunks(
     contents: &mut HashMap<SplitModuleIdentifier, OutputModuleInfo>,
     cost_model: &CostModel,
 ) {
-    let BernoulliCost {
-        request_cost,
-        load_probability,
-    } = match cost_model {
+    let bernoulli_cost = match cost_model {
         CostModel::DisableMerging => return,
         CostModel::Binary(bernoulli_cost) => *bernoulli_cost,
     };
     let perf_span = perf_span!("merge chunks");
     let _perf_span = perf_span.enter();
-    let cost = ExpectedCost {
-        request_cost: request_cost as f64,
-        load_probability,
-    };
     let mut all: FixedBitSet = FixedBitSet::new();
     for id in contents.keys() {
         match id {
@@ -265,6 +248,7 @@ pub fn merge_chunks(
         });
     }
     let chunks_before = groups.len() - 1;
+    let cost = ExpectedCost::new(bernoulli_cost, capacity);
     let alive = merge_groups(&mut groups, &cost);
 
     // Rebuild the module map: each surviving group becomes one chunk keyed by
@@ -289,7 +273,8 @@ pub fn merge_chunks(
                 info.included_symbols.extend(part.included_symbols);
             }
         }
-        info.included_symbols.sort_unstable();
+        // Each part is sorted already, which the stable sort takes advantage of.
+        info.included_symbols.sort();
     }
     let chunks_after = merged
         .keys()
@@ -304,11 +289,21 @@ pub fn merge_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
 
-    const COST: ExpectedCost = ExpectedCost {
-        request_cost: 100.0,
-        load_probability: 0.05,
-    };
+    static COST: LazyLock<ExpectedCost> = LazyLock::new(|| expected_cost(100, 0.05, 4));
+
+    fn expected_cost(
+        request_cost: usize,
+        load_probability: f64,
+        max_splits: usize,
+    ) -> ExpectedCost {
+        let cost = BernoulliCost {
+            request_cost,
+            load_probability,
+        };
+        ExpectedCost::new(cost, max_splits)
+    }
 
     fn group(splits: &[usize], size: usize) -> Group {
         let mut bits = FixedBitSet::with_capacity(4);
@@ -364,10 +359,7 @@ mod tests {
 
     #[test]
     fn merges_repeatedly() {
-        let cost = ExpectedCost {
-            request_cost: 1000.0,
-            load_probability: 0.05,
-        };
+        let cost = expected_cost(1000, 0.05, 4);
         let mut groups = vec![main_group(), group(&[0, 1], 40), group(&[0, 1, 2], 40)];
         let alive = merge_groups(&mut groups, &cost);
         // The two chunks merge, then the 80 B result goes into main.
@@ -399,11 +391,7 @@ mod tests {
             })
             .collect();
         for load_probability in [0.0, 1e-14, 0.05, 0.5, 1.0] {
-            let cost = ExpectedCost {
-                request_cost: 16384.0,
-                load_probability,
-            };
-            let cost = CostTable::new(&cost, SPLITS);
+            let cost = expected_cost(16384, load_probability, SPLITS);
             for a in &groups {
                 for b in &groups {
                     let max_saving = cost.max_saving(&cost.summary(0, a), &cost.summary(0, b));
