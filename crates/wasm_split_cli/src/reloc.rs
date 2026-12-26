@@ -145,9 +145,7 @@ impl<'a> RelocInfoParser<'a> {
         info.relocs = relocs?;
         info.data_symbols = get_data_symbols(&module.data_segments, &info.symbols)?;
         // We NEED this to be present to identify the table to fix-up
-        let Some(indirect_function_table) = find_indirect_function_table(&info.symbols) else {
-            bail!("No indirect function table found in the reloc data");
-        };
+        let indirect_function_table = find_indirect_function_table(&info.symbols)?;
         info.indirect_table = indirect_function_table;
         get_indirect_functions(&mut info, indirect_function_table, module)?;
         reconstruct_global_symbols(&mut info, module)?;
@@ -187,15 +185,23 @@ fn parse_reloc_sections(
         .collect()
 }
 
-fn find_indirect_function_table(symbols: &[SymbolInfo<'_>]) -> Option<TableId> {
-    symbols.iter().rev().find_map(|symbol| match *symbol {
+fn find_indirect_function_table(symbols: &[SymbolInfo<'_>]) -> Result<TableId> {
+    let mut tables = symbols.iter().filter_map(|symbol| match *symbol {
         SymbolInfo::Table {
             name: Some("__indirect_function_table"),
             index,
             ..
         } => Some(index as TableId),
         _ => None,
-    })
+    });
+    let Some(table) = tables.next() else {
+        bail!("No indirect function table found in the reloc data");
+    };
+    ensure!(
+        tables.next().is_none(),
+        "duplicate symbol for the indirect function table"
+    );
+    Ok(table)
 }
 
 fn get_indirect_functions(
@@ -553,7 +559,7 @@ impl RelocInfo<'_> {
     pub fn expand_relocation(&self, relocation: &RelocationEntry) -> Result<RelocDetails<'_>> {
         use wasmparser::RelocationType::*;
         let symbol_index = relocation.index as usize;
-        if symbol_index > self.symbols.len() {
+        if symbol_index >= self.symbols.len() {
             bail!("Found {relocation:?} with invalid symbol index?");
         }
         let symbol = &self.symbols[symbol_index];
@@ -969,4 +975,16 @@ fn encode_for_ty(
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_find_indirect_function_table() {
+    let table = |index| SymbolInfo::Table {
+        flags: SymbolFlags::empty(),
+        index,
+        name: Some("__indirect_function_table"),
+    };
+    assert_eq!(find_indirect_function_table(&[table(1)]).unwrap(), 1);
+    assert!(find_indirect_function_table(&[table(1), table(0)]).is_err());
 }

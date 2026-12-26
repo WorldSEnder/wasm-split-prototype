@@ -3,7 +3,7 @@ use std::{
     fmt::Debug,
 };
 
-use eyre::{Result, anyhow, bail};
+use eyre::{Result, anyhow, bail, ensure};
 use tracing::field;
 use wasmparser::{FunctionBody, Operator, RelocationEntry};
 
@@ -35,34 +35,38 @@ pub struct NodeIds {
 }
 
 impl NodeIds {
-    fn new(module: &InputModule) -> Self {
+    fn new(module: &InputModule) -> Result<Self> {
+        let table_count = module.imported_tables_num + module.tables.len();
+        ensure!(
+            module.reloc_info.indirect_table < table_count,
+            "Invalid table index in the symbol of the indirect function table"
+        );
         Self::from_counts([
             module.imported_funcs.len() + module.defined_funcs.len(),
             module.reloc_info.symbols.len(),
             module.imported_globals_num + module.globals.len(),
-            // The indirect function table and the main memory are always considered used,
-            // even if the module does not have them.
-            (module.imported_tables_num + module.tables.len())
-                .max(module.reloc_info.indirect_table + 1),
+            table_count,
             module.imported_tags_num + module.tags.len(),
+            // The main memory is always considered used, even if the module does not have it.
             (module.imported_memories_num + module.memories.len()).max(1),
         ])
     }
 
-    fn from_counts(counts: [usize; 6]) -> Self {
+    fn from_counts(counts: [usize; 6]) -> Result<Self> {
         let mut starts = [0; 7];
         for (kind, count) in counts.into_iter().enumerate() {
             starts[kind + 1] = starts[kind] + count;
         }
-        assert!(NodeId::try_from(starts[6]).is_ok(), "too many symbols");
-        Self { starts }
+        ensure!(NodeId::try_from(starts[6]).is_ok(), "too many symbols");
+        Ok(Self { starts })
     }
 
     pub fn count(&self) -> usize {
         self.starts[6]
     }
 
-    pub fn id(&self, node: DepNode) -> NodeId {
+    /// The id of a node, or `None` if the module does not have it.
+    pub fn get(&self, node: DepNode) -> Option<NodeId> {
         let (kind, index) = match node {
             DepNode::Function(index) => (0, index),
             DepNode::DataSymbol(index) => (1, index),
@@ -72,8 +76,12 @@ impl NodeIds {
             DepNode::Memory(index) => (5, index),
         };
         let id = self.starts[kind] + index;
-        assert!(id < self.starts[kind + 1], "{node:?} is out of range");
-        id as NodeId
+        (id < self.starts[kind + 1]).then_some(id as NodeId)
+    }
+
+    pub fn id(&self, node: DepNode) -> NodeId {
+        self.get(node)
+            .unwrap_or_else(|| panic!("{node:?} is out of range"))
     }
 
     pub fn node(&self, id: NodeId) -> DepNode {
@@ -154,7 +162,8 @@ impl DepGraph {
     /// A graph of functions, for testing.
     #[cfg(test)]
     pub fn of_functions(count: usize, edges: &[(NodeId, NodeId)]) -> Self {
-        Self::new(NodeIds::from_counts([count, 0, 0, 0, 0, 0]), edges.to_vec())
+        let ids = NodeIds::from_counts([count, 0, 0, 0, 0, 0]).unwrap();
+        Self::new(ids, edges.to_vec())
     }
 }
 
@@ -164,13 +173,21 @@ pub struct Dependencies {
 }
 
 pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
-    let perf_span = perf_span!("gather dependencies");
+    let perf_span = perf_span!(
+        "gather dependencies",
+        id_count = field::Empty,
+        node_count = field::Empty
+    );
     let _perf_span = perf_span.enter();
 
     struct Builder<'a, 'm>(Vec<(NodeId, NodeId)>, &'a InputModule<'m>, NodeIds);
     impl Builder<'_, '_> {
-        fn add_dep(&mut self, a: DepNode, b: DepNode) {
-            self.0.push((self.2.id(a), self.2.id(b)));
+        fn add_dep(&mut self, a: DepNode, b: DepNode) -> Result<()> {
+            let (Some(from), Some(to)) = (self.2.get(a), self.2.get(b)) else {
+                bail!("Invalid dependency of {a:?} on {b:?}, index out of range");
+            };
+            self.0.push((from, to));
+            Ok(())
         }
         fn add_reloc_dep(&mut self, a: DepNode, relocation: &RelocationEntry) -> Result<()> {
             let target = match self.1.reloc_info.expand_relocation(relocation)? {
@@ -188,27 +205,31 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
                 RelocDetails::SectionOffset(_) => None,
             };
             if let Some(target) = target {
-                self.add_dep(a, target);
+                self.add_dep(a, target)?;
             };
             Ok(())
         }
     }
 
-    let ids = NodeIds::new(module);
+    let ids = NodeIds::new(module)?;
+    perf_span.record("id_count", ids.count());
+    // Every symbol has an id, but hardly any are nodes except the defined data symbols.
+    let unused_ids = module.reloc_info.symbols.len() - module.reloc_info.data_symbols.len();
+    perf_span.record("node_count", ids.count() - unused_ids);
     let mut deps = Builder(Vec::new(), module, ids);
     let mut fns_with_relocs = vec![false; module.imported_funcs.len() + module.defined_funcs.len()];
 
     let perf_span = perf_span!("function deps from relocs", func_count = field::Empty);
     let perf_guard = perf_span.enter();
+    let mut func_count = 0usize;
     for dep_entry in iter_functions_with_relocs(module) {
         let (func_index, entry) = dep_entry?;
-        fns_with_relocs[func_index] = true;
+        if !std::mem::replace(&mut fns_with_relocs[func_index], true) {
+            func_count += 1;
+        }
         deps.add_reloc_dep(DepNode::Function(func_index), entry)?;
     }
-    perf_span.record(
-        "func_count",
-        fns_with_relocs.iter().filter(|&&has| has).count(),
-    );
+    perf_span.record("func_count", func_count);
     perf_guard.exit();
 
     let perf_span = perf_span!("stub function check", stub_count = field::Empty);
@@ -228,7 +249,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
         {
             stub_fns.insert(idx);
             for target in targets {
-                deps.add_dep(DepNode::Function(idx), DepNode::Function(target));
+                deps.add_dep(DepNode::Function(idx), DepNode::Function(target))?;
             }
         }
     }
@@ -255,7 +276,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
                 deps.add_dep(
                     DepNode::DataSymbol(container.symbol_index),
                     DepNode::DataSymbol(inner.symbol_index),
-                );
+                )?;
             }
             DataDependency::DirectedOverlap {
                 from,
@@ -267,16 +288,16 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
                     deps.add_dep(
                         DepNode::DataSymbol(container.symbol_index),
                         DepNode::DataSymbol(to.symbol_index),
-                    );
+                    )?;
                 }
                 deps.add_dep(
                     DepNode::DataSymbol(from.symbol_index),
                     DepNode::DataSymbol(to.symbol_index),
-                );
+                )?;
                 deps.add_dep(
                     DepNode::DataSymbol(to.symbol_index),
                     DepNode::DataSymbol(back_to.symbol_index),
-                );
+                )?;
             }
         }
     }
@@ -288,7 +309,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
         deps.add_dep(
             DepNode::Global(global_index),
             DepNode::DataSymbol(symbol_index),
-        );
+        )?;
     }
     perf_span.exit();
 
@@ -524,4 +545,73 @@ fn iter_data_dependencies<'m>(
         // No item on the stack, make this the only one and check the next one
         overlap_candidates.push(next_symbol);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use wasmparser::{BinaryReader, RelocationType, SymbolFlags, SymbolInfo, Table};
+
+    use super::*;
+    use crate::read::DefinedFunc;
+
+    /// A module with one table and one function, whose body is `call 7`.
+    fn module_with_invalid_call() -> InputModule<'static> {
+        let table = BinaryReader::new(&[0x70, 0x00, 0x01], 0).read::<Table>();
+        let body = BinaryReader::new(&[0x00, 0x10, 0x87, 0x80, 0x80, 0x80, 0x00, 0x0b], 0);
+        let mut module = InputModule {
+            tables: vec![table.unwrap()],
+            defined_funcs: vec![DefinedFunc {
+                type_id: 0,
+                body: FunctionBody::new(body),
+            }],
+            ..Default::default()
+        };
+        // The code section and an empty data section.
+        module.reloc_info.relocatable_ranges = vec![0..8, 8..8];
+        module.reloc_info.data_section_index = 1;
+        module
+    }
+
+    #[test]
+    fn stub_calling_a_missing_function_is_an_error() {
+        assert!(get_dependencies(&module_with_invalid_call()).is_err());
+    }
+
+    #[test]
+    fn relocation_to_a_missing_function_or_symbol_is_an_error() {
+        let dependencies_with_relocation = |function_index, symbol_index| {
+            let mut module = module_with_invalid_call();
+            module.reloc_info.symbols = vec![SymbolInfo::Func {
+                flags: SymbolFlags::BINDING_LOCAL,
+                index: function_index,
+                name: None,
+            }];
+            let relocation = RelocationEntry {
+                ty: RelocationType::FunctionIndexLeb,
+                offset: 2,
+                index: symbol_index,
+                addend: 0,
+            };
+            module.reloc_info.relocs = HashMap::from([(0, vec![relocation])]);
+            get_dependencies(&module)
+        };
+        assert!(dependencies_with_relocation(0, 0).is_ok());
+        assert!(dependencies_with_relocation(1, 0).is_err());
+        assert!(dependencies_with_relocation(0, 1).is_err());
+    }
+
+    #[test]
+    fn missing_indirect_function_table_is_an_error() {
+        let mut module = module_with_invalid_call();
+        assert!(NodeIds::new(&module).is_ok());
+        module.reloc_info.indirect_table = 1;
+        assert!(NodeIds::new(&module).is_err());
+    }
+
+    #[test]
+    fn too_many_nodes_are_an_error() {
+        let limit = NodeId::MAX as usize;
+        assert!(NodeIds::from_counts([limit, 0, 0, 0, 0, 0]).is_ok());
+        assert!(NodeIds::from_counts([limit, 1, 0, 0, 0, 0]).is_err());
+    }
 }
