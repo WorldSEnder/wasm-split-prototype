@@ -6,6 +6,7 @@ use crate::graph_utils::tarjan_scc::{SccId, SccSearch};
 use crate::options::CostModel;
 use crate::read::{ExportId, ImportId, InputFuncId, InputModule};
 use crate::tracing_support::perf_span;
+use crate::util::exponential_partition_point;
 use eyre::{Result, anyhow, bail};
 use fixedbitset::FixedBitSet;
 use lazy_static::lazy_static;
@@ -368,7 +369,7 @@ impl SplitModuleIdentifier {
 #[derive(Debug, Default)]
 pub struct SymbolOutputModules {
     ids: NodeIds,
-    /// Indexed by [`NodeId`].
+    /// Indexes into [`SplitProgramInfo::output_modules`], indexed by [`NodeId`].
     modules: Vec<u32>,
 }
 
@@ -385,7 +386,7 @@ impl SymbolOutputModules {
     }
 
     pub fn get(&self, symbol: DepNode) -> Option<usize> {
-        let output_module = self.modules[self.ids.id(symbol) as usize];
+        let output_module = self.modules[self.ids.get(symbol)? as usize];
         (output_module != Self::NOT_INCLUDED).then_some(output_module as usize)
     }
 }
@@ -454,14 +455,13 @@ struct Palette {
 
 impl Palette {
     /// Not needed by any module.
-    const NONE: Color = 0;
-    const MAIN: Color = 1;
+    const NONE: Color = Color::MAX;
+    const MAIN: Color = 0;
 
     fn new() -> Self {
         let main = SplitModuleIdentifier::Main;
         Self {
-            // The module at the index of `NONE` is only a placeholder.
-            modules: vec![main.clone(), main.clone()],
+            modules: vec![main.clone()],
             colors: HashMap::from([(main, Self::MAIN)]),
             mixed: HashMap::new(),
         }
@@ -476,11 +476,8 @@ impl Palette {
 
     /// The color of symbols that are needed by the modules of both colors.
     fn mix(&mut self, a: Color, b: Color) -> Color {
-        if a == b || b == Self::NONE {
+        if a == b {
             return a;
-        }
-        if a == Self::NONE {
-            return b;
         }
         if a == Self::MAIN || b == Self::MAIN {
             return Self::MAIN;
@@ -501,38 +498,37 @@ struct DepGraphAnalysis<'g> {
     dep_graph: &'g DepGraph,
     wbg_rooting_deps: &'g [NodeId],
     scc_search: SccSearch<'g>,
-    /// The components up to this one are exactly those reachable from the main module's roots.
-    last_main_scc: SccId,
-    scc_root_colors: Vec<(SccId, Color)>,
+    /// Indexed by [`SccId`]. Incomplete until [`Self::paint`] passes each color on to all
+    /// dependencies.
+    scc_colors: Vec<Color>,
     palette: Palette,
 }
 
 impl<'g> DepGraphAnalysis<'g> {
-    fn new(
-        dep_graph: &'g DepGraph,
-        wbg_rooting_deps: &'g [NodeId],
-        main_roots: HashSet<DepNode>,
-    ) -> Self {
-        let mut scc_search = SccSearch::new(dep_graph);
-        for root in main_roots {
-            scc_search.explore(dep_graph.ids.id(root));
-        }
+    fn new(dep_graph: &'g DepGraph, wbg_rooting_deps: &'g [NodeId]) -> Self {
         Self {
             dep_graph,
             wbg_rooting_deps,
-            last_main_scc: scc_search.component_count() as SccId,
-            scc_search,
-            scc_root_colors: vec![],
+            scc_search: SccSearch::new(dep_graph),
+            scc_colors: vec![],
             palette: Palette::new(),
         }
     }
 
-    fn explore(&mut self, roots: HashSet<DepNode>, color: SplitModuleIdentifier) {
+    fn explore(&mut self, roots: HashSet<DepNode>, color: SplitModuleIdentifier) -> Result<()> {
         let color = self.palette.color_of(color);
         for root in roots {
-            let scc = self.scc_search.explore(self.dep_graph.ids.id(root));
-            self.scc_root_colors.push((scc, color));
+            let Some(id) = self.dep_graph.ids.get(root) else {
+                bail!("Invalid root {root:?}, index out of range");
+            };
+            let scc = self.scc_search.explore(id);
+            // The components found just now are all reachable from this root.
+            self.scc_colors
+                .resize(self.scc_search.component_count(), color);
+            let scc_color = &mut self.scc_colors[scc as usize];
+            *scc_color = self.palette.mix(*scc_color, color);
         }
+        Ok(())
     }
 
     /// Returns the color of every node, and the modules of all colors.
@@ -541,25 +537,12 @@ impl<'g> DepGraphAnalysis<'g> {
             dep_graph,
             wbg_rooting_deps,
             scc_search,
-            last_main_scc,
-            scc_root_colors,
+            mut scc_colors,
             mut palette,
         } = self;
-        let mut scc_colors = vec![Palette::NONE; scc_search.component_count() + 1];
-        for (scc, color) in scc_root_colors {
-            let scc_color = &mut scc_colors[scc as usize];
-            *scc_color = palette.mix(*scc_color, color);
-        }
         let mut node_colors = vec![Palette::NONE; dep_graph.ids.count()];
-        // The dependencies of the main module are in the main module, so there is no need to
-        // follow them.
-        for scc in 1..=last_main_scc {
-            for &node in scc_search.members_of(scc) {
-                node_colors[node as usize] = Palette::MAIN;
-            }
-        }
         // In this order, everything that depends on a component comes before it.
-        for scc in (last_main_scc + 1..=scc_search.component_count() as SccId).rev() {
+        for scc in (0..scc_search.component_count() as SccId).rev() {
             let members = scc_search.members_of(scc);
             let mut color = scc_colors[scc as usize];
             if members
@@ -571,7 +554,9 @@ impl<'g> DepGraphAnalysis<'g> {
             for &node in members {
                 node_colors[node as usize] = color;
                 for &dependency in dep_graph.dependencies(node) {
-                    let dep_scc = scc_search.component_of(dependency);
+                    let dep_scc = scc_search
+                        .component_of(dependency)
+                        .expect("dependencies are explored along with their dependents");
                     if dep_scc != scc {
                         let dep_color = &mut scc_colors[dep_scc as usize];
                         *dep_color = palette.mix(*dep_color, color);
@@ -583,11 +568,14 @@ impl<'g> DepGraphAnalysis<'g> {
     }
 }
 
+/// `others` must be sorted.
 fn depends_on_any(dep_graph: &DepGraph, node: NodeId, others: &[NodeId]) -> bool {
-    let dependencies = dep_graph.dependencies(node);
-    others
-        .iter()
-        .any(|other| dependencies.binary_search(other).is_ok())
+    let mut dependencies = dep_graph.dependencies(node);
+    others.iter().any(|other| {
+        let skipped = exponential_partition_point(dependencies, |dependency| dependency < other);
+        dependencies = &dependencies[skipped..];
+        dependencies.first() == Some(other)
+    })
 }
 
 pub fn compute_split_modules(
@@ -613,10 +601,11 @@ pub fn compute_split_modules(
         .collect();
 
     let ids = dep_graph.ids;
-    let wbg_rooting_deps: Vec<_> = wbg_rooting_funs(dep_graph, module)
+    let mut wbg_rooting_deps: Vec<_> = wbg_rooting_funs(dep_graph, module)
         .into_iter()
         .map(|dep| ids.id(dep))
         .collect();
+    wbg_rooting_deps.sort_unstable();
 
     // Determine reachable symbols (excluding main module symbols) for each
     // split module. Symbols may be reachable from more than one split module;
@@ -624,7 +613,8 @@ pub fn compute_split_modules(
     let perf_span = perf_span!("explore module", module = "<main>");
     let perf_span = perf_span.enter();
     let main_roots = get_main_module_roots(module, &split_points);
-    let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps, main_roots);
+    let mut graph_analysis = DepGraphAnalysis::new(dep_graph, &wbg_rooting_deps);
+    graph_analysis.explore(main_roots, SplitModuleIdentifier::Main)?;
     perf_span.exit();
 
     let mut program_info = SplitProgramInfo::default();
@@ -636,7 +626,7 @@ pub fn compute_split_modules(
             index: module_index,
         };
         program_info.split_names.push(module_name.clone());
-        graph_analysis.explore(roots, color);
+        graph_analysis.explore(roots, color)?;
     }
 
     // We "paint" each dependency with the modules it must be loaded in, then put them into that module
@@ -822,4 +812,24 @@ fn module_defines_anything(
         _ => false,
     });
     defines_function || data.emits_data_in(input_module, output_module_index, info)
+}
+
+#[cfg(test)]
+#[test]
+fn test_missing_root_is_an_error() {
+    let graph = DepGraph::of_functions(1, &[]);
+    let mut analysis = DepGraphAnalysis::new(&graph, &[]);
+    let mut explore = |root| analysis.explore(HashSet::from([root]), SplitModuleIdentifier::Main);
+    assert!(explore(DepNode::Function(0)).is_ok());
+    assert!(explore(DepNode::Function(1)).is_err());
+    assert!(explore(DepNode::Table(0)).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn test_missing_symbol_is_in_no_output_module() {
+    let mut output_modules = SymbolOutputModules::new(DepGraph::of_functions(2, &[]).ids);
+    output_modules.set(DepNode::Function(0), 3);
+    let modules = [0, 1, 2].map(|func| output_modules.get(DepNode::Function(func)));
+    assert_eq!(modules, [Some(3), None, None]);
 }

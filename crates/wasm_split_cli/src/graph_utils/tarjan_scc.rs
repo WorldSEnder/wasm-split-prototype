@@ -1,6 +1,6 @@
 use crate::dep_graph::{DepGraph, NodeId};
 
-/// The number of a strongly connected component, starting from 1.
+/// The index of a strongly connected component, in `0..component_count()`.
 ///
 /// A component always has a higher number than the components it depends on.
 pub type SccId = u32;
@@ -9,8 +9,8 @@ pub type SccId = u32;
 /// start at some root.
 pub struct SccSearch<'g> {
     graph: &'g DepGraph,
-    /// The component of each node, or 0 as long as it is not known.
-    components: Vec<SccId>,
+    /// One more than the component of each node, or 0 as long as it is not known.
+    components: Vec<u32>,
     /// The order in which the nodes were discovered, starting from 1, or 0 for the other nodes.
     discovered: Vec<u32>,
     next_discovery: u32,
@@ -42,8 +42,8 @@ impl<'g> SccSearch<'g> {
 
     /// Explore everything reachable from the root, and return the component of the root.
     pub fn explore(&mut self, root: NodeId) -> SccId {
-        if self.components[root as usize] != 0 {
-            return self.components[root as usize];
+        if let Some(component) = self.component_of(root) {
+            return component;
         }
         // The nodes that are discovered, but not in a component yet.
         let mut stack = vec![];
@@ -70,7 +70,8 @@ impl<'g> SccSearch<'g> {
                 self.finish_component(node, &mut stack);
             }
         }
-        self.components[root as usize]
+        // The root is the last node to finish.
+        self.component_count() as SccId - 1
     }
 
     fn discover(&mut self, node: NodeId, stack: &mut Vec<NodeId>) -> Frame {
@@ -87,9 +88,9 @@ impl<'g> SccSearch<'g> {
 
     /// Everything on the stack down to the first discovered node is a component.
     fn finish_component(&mut self, first: NodeId, stack: &mut Vec<NodeId>) {
-        let component = self.ends.len() as SccId + 1;
+        let component = self.ends.len() as SccId;
         while let Some(member) = stack.pop() {
-            self.components[member as usize] = component;
+            self.components[member as usize] = component + 1;
             self.members.push(member);
             if member == first {
                 break;
@@ -98,18 +99,18 @@ impl<'g> SccSearch<'g> {
         self.ends.push(self.members.len());
     }
 
-    /// The number of components found so far, which is also the highest [`SccId`].
+    /// The number of components found so far.
     pub fn component_count(&self) -> usize {
         self.ends.len()
     }
 
-    /// The component of a node that has been explored.
-    pub fn component_of(&self, node: NodeId) -> SccId {
-        self.components[node as usize]
+    /// The component of a node, or `None` if the node has not been explored.
+    pub fn component_of(&self, node: NodeId) -> Option<SccId> {
+        self.components[node as usize].checked_sub(1)
     }
 
     pub fn members_of(&self, component: SccId) -> &[NodeId] {
-        let index = component as usize - 1;
+        let index = component as usize;
         let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
         &self.members[start..self.ends[index]]
     }
@@ -145,15 +146,15 @@ mod tests {
             members.sort();
             members
         };
-        let inner_12 = search.component_of(1);
-        let inner_567 = search.component_of(5);
+        let inner_12 = search.component_of(1).unwrap();
+        let inner_567 = search.component_of(5).unwrap();
         assert_eq!(members(roots[0]), [0]);
         assert_eq!(members(roots[1]), [3]);
         assert_eq!(members(inner_12), [1, 2]);
         assert_eq!(members(inner_567), [5, 6, 7]);
         // 99 and 100 are not reachable.
         assert_eq!(search.component_count(), 4);
-        assert_eq!(search.component_of(99), 0);
+        assert_eq!(search.component_of(99), None);
 
         // Components have a higher number than their dependencies.
         assert!(roots[0] > inner_12);
