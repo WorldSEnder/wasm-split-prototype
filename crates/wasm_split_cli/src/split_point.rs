@@ -227,7 +227,7 @@ fn get_main_module_roots(module: &InputModule, split_points: &[SplitPoint]) -> H
     }
 
     // We root every unused indirect at the root
-    for &func_id in &module.reloc_info.visible_indirects {
+    for func_id in module.reloc_info.visible_indirects.ones() {
         roots.insert(DepNode::Function(func_id));
     }
 
@@ -412,7 +412,7 @@ pub struct SplitProgramInfo {
     ///   with the main module).
     /// - an additional shim function needs to be used in the indirect_function_table instead of it,
     ///   because other modules expect the original signature.
-    pub needs_shim_in_main: HashSet<InputFuncId>,
+    pub needs_shim_in_main: FixedBitSet,
     pub data_relocations: data::DataEmitInfo,
 }
 
@@ -662,7 +662,7 @@ pub fn compute_split_modules(
                 continue;
             };
             if depends_on_any(dep_graph, ids.id(*node), &wbg_rooting_deps) {
-                program_info.needs_shim_in_main.insert(func_id);
+                program_info.needs_shim_in_main.grow_and_insert(func_id);
             }
         }
     }
