@@ -90,14 +90,15 @@ impl ExpectedCost {
         self.load_chances[splits] * (self.request_cost + size as f64)
     }
 
-    /// Expected bytes saved by merging `a` into `b`; negative if that costs more.
-    fn saving(&self, a: &Group, b: &Group) -> f64 {
-        let cost_a = self.cost(a.split_count, a.size);
-        if b.is_main {
-            return cost_a - a.size as f64;
-        }
-        let union = a.splits.union_count(&b.splits);
-        cost_a + self.cost(b.split_count, b.size) - self.cost(union, a.size + b.size)
+    /// Expected bytes saved by merging chunk `a` into chunk `b`, where `union` is the number of
+    /// splits that need either; negative if that costs more.
+    fn saving(&self, a: &Summary, b: &Summary, union: usize) -> f64 {
+        a.cost + b.cost - self.cost(union, a.size + b.size)
+    }
+
+    /// Like [`Self::saving`] for merging `a` into the main module.
+    fn saving_in_main(&self, a: &Summary) -> f64 {
+        a.cost - a.size as f64
     }
 
     fn summary(&self, index: usize, group: &Group) -> Summary {
@@ -108,19 +109,9 @@ impl ExpectedCost {
             cost: self.cost(group.split_count, group.size),
         }
     }
-
-    /// An upper bound for [`Self::saving`] if `b` is not the main module, without looking
-    /// at the split sets: their union has at least as many splits as the larger one.
-    fn max_saving(&self, a: &Summary, b: &Summary) -> f64 {
-        let min_union = a.split_count.max(b.split_count);
-        let size = a.size + b.size;
-        // Far larger than the rounding errors in `saving`, whatever the load chances are.
-        let margin = 1e-9 * (self.request_cost + size as f64);
-        a.cost + b.cost - self.cost(min_union, size) + margin
-    }
 }
 
-/// What [`ExpectedCost::max_saving`] needs to know about a group. Merging compares every small
+/// What [`ExpectedCost::saving`] needs to know about a group. Merging compares every small
 /// chunk with all others, which is much faster if these numbers are next to each other.
 struct Summary {
     index: usize,
@@ -138,6 +129,16 @@ fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
     let mut chunks: Vec<Summary> = (1..groups.len())
         .map(|g| cost.summary(g, &groups[g]))
         .collect();
+    // Which chunks each split needs, as indices into `groups`. A chunk stays in here after it is
+    // merged into another one.
+    let mut chunks_by_split = vec![vec![]; groups[0].splits.len()];
+    for chunk in &chunks {
+        for split in groups[chunk.index].splits.ones() {
+            chunks_by_split[split].push(chunk.index);
+        }
+    }
+    // Indexed like `groups`.
+    let mut common_splits = vec![0; groups.len()];
     loop {
         // The chunks that this pass has not looked at yet, smallest first.
         let mut queue: BTreeSet<(usize, usize)> = chunks
@@ -148,13 +149,17 @@ fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
         while let Some((_, small)) = queue.pop_first() {
             let summary = cost.summary(small, &groups[small]);
             // The main module is always a target.
-            let (mut saving, mut target) = (cost.saving(&groups[small], &groups[0]), 0);
-            for chunk in chunks.iter().filter(|chunk| chunk.index != small) {
-                // Counting the union in `saving` is slow, and most groups can't win.
-                if cost.max_saving(&summary, chunk) < saving {
-                    continue;
+            let (mut saving, mut target) = (cost.saving_in_main(&summary), 0);
+            // Much faster than counting the union with each of the other chunks.
+            common_splits.fill(0);
+            for split in groups[small].splits.ones() {
+                for &chunk in &chunks_by_split[split] {
+                    common_splits[chunk] += 1;
                 }
-                let candidate = cost.saving(&groups[small], &groups[chunk.index]);
+            }
+            for chunk in chunks.iter().filter(|chunk| chunk.index != small) {
+                let union = summary.split_count + chunk.split_count - common_splits[chunk.index];
+                let candidate = cost.saving(&summary, chunk, union);
                 // The lowest index wins a tie, so the output is reproducible.
                 if candidate > saving {
                     (saving, target) = (candidate, chunk.index);
@@ -177,6 +182,9 @@ fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
             merged_any = true;
             let into = &mut groups[target];
             let was_queued = queue.remove(&(into.size, target));
+            for split in taken.splits.difference(&into.splits) {
+                chunks_by_split[split].push(target);
+            }
             into.splits.union_with(&taken.splits);
             into.split_count = into.splits.count_ones(..);
             into.size += taken.size;
@@ -368,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn max_saving_is_an_upper_bound() {
+    fn repeats_until_no_merge_saves_anything() {
         const SPLITS: usize = 12;
         // A small linear congruential generator, to get the same groups on every run.
         let mut state = 1u32;
@@ -376,27 +384,33 @@ mod tests {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             (state >> 8) as usize % below
         };
-        let groups: Vec<Group> = (0..200)
-            .map(|_| {
-                let splits: Vec<usize> = (0..SPLITS).filter(|_| random(3) == 0).collect();
-                let mut bits = FixedBitSet::with_capacity(SPLITS);
-                splits.iter().for_each(|&i| bits.insert(i));
+        let mut groups: Vec<Group> = (0..200)
+            .map(|index| {
+                let is_main = index == 0;
+                let mut splits = FixedBitSet::with_capacity(SPLITS);
+                splits.extend((0..SPLITS).filter(|_| is_main || random(3) == 0));
                 Group {
-                    split_count: bits.count_ones(..),
-                    splits: bits,
+                    split_count: splits.count_ones(..),
+                    splits,
                     size: random(20_000),
-                    is_main: false,
+                    is_main,
                     members: vec![],
                 }
             })
             .collect();
-        for load_probability in [0.0, 1e-14, 0.05, 0.5, 1.0] {
-            let cost = expected_cost(16384, load_probability, SPLITS);
-            for a in &groups {
-                for b in &groups {
-                    let max_saving = cost.max_saving(&cost.summary(0, a), &cost.summary(0, b));
-                    assert!(cost.saving(a, b) <= max_saving);
-                }
+        let cost = expected_cost(16384, 0.05, SPLITS);
+        let alive = merge_groups(&mut groups, &cost);
+        let chunks: Vec<&Group> = (1..groups.len())
+            .filter(|&index| alive[index])
+            .map(|index| &groups[index])
+            .collect();
+        assert!((2..199).contains(&chunks.len()), "{}", chunks.len());
+        for (index, a) in chunks.iter().enumerate() {
+            let summary = cost.summary(0, a);
+            assert!(cost.saving_in_main(&summary) <= 0.0);
+            for b in &chunks[..index] {
+                let union = a.splits.union_count(&b.splits);
+                assert!(cost.saving(&summary, &cost.summary(0, b), union) <= 0.0);
             }
         }
     }
