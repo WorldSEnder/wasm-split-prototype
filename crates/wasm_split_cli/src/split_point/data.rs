@@ -18,8 +18,9 @@ use super::{OutputModuleInfo, SplitProgramInfo};
 pub struct LateDataRange {
     // range of bytes in the input segment data that makes up this symbol
     pub input_range: Range<u64>,
-    // the modules whose symbols are in this range, see `SplitModuleIdentifier::also_in`
-    needed_by: SplitModuleIdentifier,
+    // the modules whose symbols are in this range, see `SplitModuleIdentifier::also_in`,
+    // or `None` if that is only `in_module`
+    needed_by: Option<SplitModuleIdentifier>,
     // the module emitting this range, which is loaded whenever any of `needed_by` is
     in_module: usize,
     /// Power of 2. The alignment inferred for the range's first symbol, raised only by
@@ -57,7 +58,7 @@ pub struct RangeLayout {
 /// The overlong check remains as a safety net.
 fn layout_ranges(ranges: &mut [LateDataRange]) -> RangeLayout {
     let mut emit_order: Vec<_> = (0..ranges.len()).collect();
-    emit_order.sort_by_key(|&range_idx| {
+    emit_order.par_sort_by_key(|&range_idx| {
         let range = &ranges[range_idx];
         (
             std::cmp::Reverse(range.data_align),
@@ -392,16 +393,20 @@ impl DataEmitInfo {
                     }
                     // Track the modules actually needing the range, not the module chosen to
                     // emit it: the latter may be a superset chunk, which would rule out an exact
-                    // chunk for a later, larger requirement. Record every owner, even one that
-                    // happens to be the module currently chosen: its splits are needed too.
-                    back.needed_by
-                        .also_in(&program_info.output_modules[module_index].0);
+                    // chunk for a later, larger requirement. Record every owner, including
+                    // `in_module`, which is that of the first symbol: its splits are needed too.
+                    if back.in_module != module_index {
+                        let output_modules = &program_info.output_modules;
+                        back.needed_by
+                            .get_or_insert_with(|| output_modules[back.in_module].0.clone())
+                            .also_in(&output_modules[module_index].0);
+                    }
                 }
             }
             if !has_merged {
                 ranges.push(LateDataRange {
                     input_range: data_range,
-                    needed_by: program_info.output_modules[module_index].0.clone(),
+                    needed_by: None,
                     in_module: module_index,
                     data_align,
                     segment_offset: u64::MAX, // filled in later
@@ -416,7 +421,10 @@ impl DataEmitInfo {
         for segment in &mut per_segment {
             if let DataSegmentAnalysis::Ranges { ranges, .. } = segment {
                 for range in ranges {
-                    let placement = placement_module(&range.needed_by);
+                    let Some(needed_by) = &range.needed_by else {
+                        continue;
+                    };
+                    let placement = placement_module(needed_by);
                     if placement != range.in_module {
                         trace!(
                             "data range {:?} placed in module {placement}",
