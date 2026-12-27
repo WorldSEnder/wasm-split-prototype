@@ -216,7 +216,8 @@ impl IndirectFunctionEmitInfo {
             .filter(|&&func| {
                 program_info
                     .symbol_output_module
-                    .contains_key(&DepNode::Function(func))
+                    .get(DepNode::Function(func))
+                    .is_some()
             })
             .cloned()
             .collect::<HashSet<_>>();
@@ -233,9 +234,9 @@ impl IndirectFunctionEmitInfo {
         }
 
         let module_for_func = |func_id| {
-            *program_info
+            program_info
                 .symbol_output_module
-                .get(&DepNode::Function(func_id))
+                .get(DepNode::Function(func_id))
                 .unwrap_or_else(|| panic!("No module for indirect function {func_id}"))
         };
 
@@ -440,10 +441,7 @@ impl<'a> ModuleEmitState<'a> {
         let mut local_shims = HashMap::new();
 
         for (func, func_import) in emit_state.input_module.imported_funcs.iter().enumerate() {
-            if !output_module_info
-                .included_symbols
-                .contains(&DepNode::Function(func))
-            {
+            if !output_module_info.includes(&DepNode::Function(func)) {
                 continue;
             }
             debug_assert!(
@@ -461,13 +459,7 @@ impl<'a> ModuleEmitState<'a> {
             });
         }
 
-        let mut included_symbols = output_module_info
-            .included_symbols
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        included_symbols.sort();
-        for dep in &included_symbols {
+        for dep in &output_module_info.included_symbols {
             if let &dep @ DepNode::Function(input_func) = dep {
                 let is_import = input_func < emit_state.input_module.imported_funcs.len();
                 if !is_import {
@@ -496,13 +488,8 @@ impl<'a> ModuleEmitState<'a> {
         let mut also_needs_indirect_table =
             !emit_state.indirect_functions.table_range_for_output_module[output_module_index]
                 .is_empty();
-        let mut used_shared_deps = output_module_info
-            .used_shared_deps
-            .iter()
-            .collect::<Vec<_>>();
-        used_shared_deps.sort();
-        for used_shared in used_shared_deps {
-            if output_module_info.included_symbols.contains(used_shared) {
+        for used_shared in &output_module_info.used_shared_deps {
+            if output_module_info.includes(used_shared) {
                 continue;
             }
             match used_shared {
@@ -526,8 +513,8 @@ impl<'a> ModuleEmitState<'a> {
             }
         }
         let ift_dep = emit_state.input_module.indirect_function_table();
-        let defines_ift = output_module_info.included_symbols.contains(&ift_dep);
-        let imports_ift = output_module_info.used_shared_deps.contains(&ift_dep);
+        let defines_ift = output_module_info.includes(&ift_dep);
+        let imports_ift = output_module_info.uses_shared(&ift_dep);
         if !imports_ift && also_needs_indirect_table && !defines_ift {
             if emit_state.input_options.strict_tests {
                 panic!("module should import indirect function table because it needs it");
@@ -558,7 +545,7 @@ impl<'a> ModuleEmitState<'a> {
                 ExternalKind::Tag => DepNode::Tag(export.index as usize),
                 ExternalKind::Memory => continue,
             };
-            if !output_module_info.included_symbols.contains(&dep) {
+            if !output_module_info.includes(&dep) {
                 continue;
             }
             let defined_id = match export.kind {
@@ -580,7 +567,7 @@ impl<'a> ModuleEmitState<'a> {
             });
             exported_dont_share.insert(dep);
         }
-        for dep in &included_symbols {
+        for dep in &output_module_info.included_symbols {
             if !program_info.shared_deps.contains(dep) || exported_dont_share.contains(dep) {
                 continue;
             }
@@ -1384,7 +1371,7 @@ impl wasm_encoder::reencode::Reencode for FuncReencoder<'_> {
 pub fn emit_modules<'info, M: Send>(
     program_info: &'info SplitProgramInfo,
     emit_state: &EmitState,
-    emit_fn: impl Fn(usize, &'info SplitModuleIdentifier, Vec<u8>) -> M + Sync,
+    emit_fn: impl Fn(usize, &'info SplitModuleIdentifier, Vec<u8>) -> Result<M> + Sync,
 ) -> Result<Vec<M>> {
     use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
     let emit_span = tracing::span::Span::current();
@@ -1413,7 +1400,7 @@ pub fn emit_modules<'info, M: Send>(
 
             let data = emit_state.output_module.finish();
             emit_span.record("data_size", data.len());
-            Ok(Some(emit_fn(output_module_index, identifier, data)))
+            emit_fn(output_module_index, identifier, data).map(Some)
         })
         .filter_map(|maybe_empty| maybe_empty.transpose())
         .collect::<Result<_>>()?;

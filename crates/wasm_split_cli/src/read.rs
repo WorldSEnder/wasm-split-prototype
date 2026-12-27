@@ -19,6 +19,7 @@ use crate::{
         FeatureTag as WsFeature, SubsectionTag as WsSubsectionTag, Version as WsVersion,
     },
     reloc::{RelocInfo, RelocInfoParser},
+    util::instrument_once,
 };
 
 pub type FuncTypeId = usize;
@@ -414,6 +415,7 @@ impl<'a> InputModule<'a> {
         let parser = wasmparser::Parser::new(0);
         let mut dwarf_state = DwarfParseState::default();
         let mut num_split_sections_found = 0;
+        let mut name_section = None;
         for payload in parser.parse_all(wasm) {
             let payload = payload?;
             let was_reloc_section = reloc_info.visit_payload(&payload)?;
@@ -493,7 +495,7 @@ impl<'a> InputModule<'a> {
                         }};
                     }
                     match (reader.as_known(), reader.name()) {
-                        (KnownCustom::Name(names), _) => module.names = Names::from_reader(names)?,
+                        (KnownCustom::Name(names), _) => name_section = Some(names),
                         (KnownCustom::Producers(producers), _) => {
                             module.producers = Some(producers);
                         }
@@ -561,7 +563,12 @@ impl<'a> InputModule<'a> {
                 num_split_sections_found
             );
         }
-        module.reloc_info = reloc_info.finish(&module)?;
+        let (names, reloc_info) = rayon::join(
+            instrument_once(|| name_section.map(Names::from_reader).transpose()),
+            instrument_once(|| reloc_info.finish(&module)),
+        );
+        module.names = names?.unwrap_or_default();
+        module.reloc_info = reloc_info?;
         module.dwarf = dwarf_state.into();
 
         for (import_id, import) in module.imports.iter().enumerate() {

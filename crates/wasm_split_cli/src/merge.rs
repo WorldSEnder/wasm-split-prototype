@@ -19,9 +19,10 @@
 //! Greedy: take the smallest chunk, merge it where that saves the most, leave it
 //! alone if nothing saves anything, repeat until a whole pass merges nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use fixedbitset::FixedBitSet;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use wasmparser::SymbolInfo;
 
 use crate::BernoulliCost;
@@ -59,36 +60,73 @@ fn estimated_size(module: &InputModule, info: &OutputModuleInfo) -> usize {
 
 struct Group {
     splits: FixedBitSet,
+    /// `splits.count_ones(..)`, kept because every comparison needs it.
+    split_count: usize,
     size: usize,
     is_main: bool,
     members: Vec<SplitModuleIdentifier>,
 }
 
-/// [`CostModel::Binary`] with both parameters as `f64`.
+/// [`CostModel::Binary`], prepared for computing the cost of many groups.
 struct ExpectedCost {
     request_cost: f64,
-    load_probability: f64,
+    /// The chance that a chunk gets loaded, indexed by the number of splits that need it.
+    load_chances: Vec<f64>,
 }
 
 impl ExpectedCost {
-    fn load_chance(&self, splits: usize) -> f64 {
-        // cap out at splits == i32::MAX, which most likely corresponds to probability 0. or 1. up to floating precision
-        1.0 - (1.0 - self.load_probability).powi(splits.min(i32::MAX as usize) as i32)
+    fn new(cost: BernoulliCost, max_splits: usize) -> Self {
+        let load_chance = |splits: usize| {
+            // cap out at splits == i32::MAX, which most likely corresponds to probability 0. or 1. up to floating precision
+            1.0 - (1.0 - cost.load_probability).powi(splits.min(i32::MAX as usize) as i32)
+        };
+        Self {
+            request_cost: cost.request_cost as f64,
+            load_chances: (0..=max_splits).map(load_chance).collect(),
+        }
     }
 
     fn cost(&self, splits: usize, size: usize) -> f64 {
-        self.load_chance(splits) * (self.request_cost + size as f64)
+        self.load_chances[splits] * (self.request_cost + size as f64)
     }
 
     /// Expected bytes saved by merging `a` into `b`; negative if that costs more.
     fn saving(&self, a: &Group, b: &Group) -> f64 {
-        let cost_a = self.cost(a.splits.count_ones(..), a.size);
+        let cost_a = self.cost(a.split_count, a.size);
         if b.is_main {
             return cost_a - a.size as f64;
         }
         let union = a.splits.union_count(&b.splits);
-        cost_a + self.cost(b.splits.count_ones(..), b.size) - self.cost(union, a.size + b.size)
+        cost_a + self.cost(b.split_count, b.size) - self.cost(union, a.size + b.size)
     }
+
+    fn summary(&self, index: usize, group: &Group) -> Summary {
+        Summary {
+            index,
+            split_count: group.split_count,
+            size: group.size,
+            cost: self.cost(group.split_count, group.size),
+        }
+    }
+
+    /// An upper bound for [`Self::saving`] if `b` is not the main module, without looking
+    /// at the split sets: their union has at least as many splits as the larger one.
+    fn max_saving(&self, a: &Summary, b: &Summary) -> f64 {
+        let min_union = a.split_count.max(b.split_count);
+        let size = a.size + b.size;
+        // Far larger than the rounding errors in `saving`, whatever the load chances are.
+        let margin = 1e-9 * (self.request_cost + size as f64);
+        a.cost + b.cost - self.cost(min_union, size) + margin
+    }
+}
+
+/// What [`ExpectedCost::max_saving`] needs to know about a group. Merging compares every small
+/// chunk with all others, which is much faster if these numbers are next to each other.
+struct Summary {
+    index: usize,
+    split_count: usize,
+    size: usize,
+    cost: f64,
 }
 
 /// Greedily merges groups for as long as that lowers the expected cost.
@@ -96,27 +134,40 @@ impl ExpectedCost {
 /// groups are left empty.
 fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
     let mut alive: Vec<bool> = vec![true; groups.len()];
+    // The remaining chunks, in ascending order of their index.
+    let mut chunks: Vec<Summary> = (1..groups.len())
+        .map(|g| cost.summary(g, &groups[g]))
+        .collect();
     loop {
-        let mut settled = vec![false; groups.len()];
+        // The chunks that this pass has not looked at yet, smallest first.
+        let mut queue: BTreeSet<(usize, usize)> = chunks
+            .iter()
+            .map(|chunk| (chunk.size, chunk.index))
+            .collect();
         let mut merged_any = false;
-        while let Some(small) = (1..groups.len())
-            .filter(|&g| alive[g] && !settled[g])
-            .min_by_key(|&g| (groups[g].size, g))
-        {
-            let (saving, target) = (0..groups.len())
-                .filter(|&g| g != small && alive[g])
-                .map(|g| (cost.saving(&groups[small], &groups[g]), g))
+        while let Some((_, small)) = queue.pop_first() {
+            let summary = cost.summary(small, &groups[small]);
+            // The main module is always a target.
+            let (mut saving, mut target) = (cost.saving(&groups[small], &groups[0]), 0);
+            for chunk in chunks.iter().filter(|chunk| chunk.index != small) {
+                // Counting the union in `saving` is slow, and most groups can't win.
+                if cost.max_saving(&summary, chunk) < saving {
+                    continue;
+                }
+                let candidate = cost.saving(&groups[small], &groups[chunk.index]);
                 // The lowest index wins a tie, so the output is reproducible.
-                .max_by(|x, y| x.0.total_cmp(&y.0).then(y.1.cmp(&x.1)))
-                .expect("the main module is always a target");
+                if candidate > saving {
+                    (saving, target) = (candidate, chunk.index);
+                }
+            }
             if saving <= 0.0 {
-                settled[small] = true;
                 continue;
             }
             let taken = std::mem::replace(
                 &mut groups[small],
                 Group {
                     splits: FixedBitSet::new(),
+                    split_count: 0,
                     size: 0,
                     is_main: false,
                     members: vec![],
@@ -125,9 +176,18 @@ fn merge_groups(groups: &mut [Group], cost: &ExpectedCost) -> Vec<bool> {
             alive[small] = false;
             merged_any = true;
             let into = &mut groups[target];
+            let was_queued = queue.remove(&(into.size, target));
             into.splits.union_with(&taken.splits);
+            into.split_count = into.splits.count_ones(..);
             into.size += taken.size;
             into.members.extend(taken.members);
+            if was_queued {
+                queue.insert((into.size, target));
+            }
+            chunks.retain(|chunk| chunk.index != small);
+            if let Some(chunk) = chunks.iter_mut().find(|chunk| chunk.index == target) {
+                *chunk = cost.summary(target, into);
+            }
         }
         if !merged_any {
             return alive;
@@ -140,19 +200,12 @@ pub fn merge_chunks(
     contents: &mut HashMap<SplitModuleIdentifier, OutputModuleInfo>,
     cost_model: &CostModel,
 ) {
-    let BernoulliCost {
-        request_cost,
-        load_probability,
-    } = match cost_model {
+    let bernoulli_cost = match cost_model {
         CostModel::DisableMerging => return,
         CostModel::Binary(bernoulli_cost) => *bernoulli_cost,
     };
     let perf_span = perf_span!("merge chunks");
     let _perf_span = perf_span.enter();
-    let cost = ExpectedCost {
-        request_cost: request_cost as f64,
-        load_probability,
-    };
     let mut all: FixedBitSet = FixedBitSet::new();
     for id in contents.keys() {
         match id {
@@ -164,6 +217,7 @@ pub fn merge_chunks(
     let capacity = all.len();
 
     let mut groups = vec![Group {
+        split_count: all.count_ones(..),
         splits: all,
         size: 0,
         is_main: true,
@@ -175,21 +229,26 @@ pub fn merge_chunks(
         .filter(|id| matches!(id, SplitModuleIdentifier::Chunk { .. }))
         .collect();
     chunk_ids.sort();
-    for id in chunk_ids {
+    let sizes: Vec<usize> = chunk_ids
+        .par_iter()
+        .map(|id| estimated_size(module, &contents[*id]))
+        .collect();
+    for (id, size) in chunk_ids.into_iter().zip(sizes) {
         let SplitModuleIdentifier::Chunk { needed_by: set } = id else {
             unreachable!()
         };
-        let info = &contents[id];
         let mut splits = FixedBitSet::with_capacity(capacity);
         splits.union_with(set);
         groups.push(Group {
+            split_count: splits.count_ones(..),
             splits,
-            size: estimated_size(module, info),
+            size,
             is_main: false,
             members: vec![id.clone()],
         });
     }
     let chunks_before = groups.len() - 1;
+    let cost = ExpectedCost::new(bernoulli_cost, capacity);
     let alive = merge_groups(&mut groups, &cost);
 
     // Rebuild the module map: each surviving group becomes one chunk keyed by
@@ -214,6 +273,8 @@ pub fn merge_chunks(
                 info.included_symbols.extend(part.included_symbols);
             }
         }
+        // Each part is sorted already, which the stable sort takes advantage of.
+        info.included_symbols.sort();
     }
     let chunks_after = merged
         .keys()
@@ -228,16 +289,27 @@ pub fn merge_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
 
-    const COST: ExpectedCost = ExpectedCost {
-        request_cost: 100.0,
-        load_probability: 0.05,
-    };
+    static COST: LazyLock<ExpectedCost> = LazyLock::new(|| expected_cost(100, 0.05, 4));
+
+    fn expected_cost(
+        request_cost: usize,
+        load_probability: f64,
+        max_splits: usize,
+    ) -> ExpectedCost {
+        let cost = BernoulliCost {
+            request_cost,
+            load_probability,
+        };
+        ExpectedCost::new(cost, max_splits)
+    }
 
     fn group(splits: &[usize], size: usize) -> Group {
         let mut bits = FixedBitSet::with_capacity(4);
         splits.iter().for_each(|&i| bits.insert(i));
         Group {
+            split_count: bits.count_ones(..),
             splits: bits,
             size,
             is_main: false,
@@ -287,14 +359,45 @@ mod tests {
 
     #[test]
     fn merges_repeatedly() {
-        let cost = ExpectedCost {
-            request_cost: 1000.0,
-            load_probability: 0.05,
-        };
+        let cost = expected_cost(1000, 0.05, 4);
         let mut groups = vec![main_group(), group(&[0, 1], 40), group(&[0, 1, 2], 40)];
         let alive = merge_groups(&mut groups, &cost);
         // The two chunks merge, then the 80 B result goes into main.
         assert_eq!(alive, vec![true, false, false]);
         assert_eq!(groups[0].size, 80);
+    }
+
+    #[test]
+    fn max_saving_is_an_upper_bound() {
+        const SPLITS: usize = 12;
+        // A small linear congruential generator, to get the same groups on every run.
+        let mut state = 1u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % below
+        };
+        let groups: Vec<Group> = (0..200)
+            .map(|_| {
+                let splits: Vec<usize> = (0..SPLITS).filter(|_| random(3) == 0).collect();
+                let mut bits = FixedBitSet::with_capacity(SPLITS);
+                splits.iter().for_each(|&i| bits.insert(i));
+                Group {
+                    split_count: bits.count_ones(..),
+                    splits: bits,
+                    size: random(20_000),
+                    is_main: false,
+                    members: vec![],
+                }
+            })
+            .collect();
+        for load_probability in [0.0, 1e-14, 0.05, 0.5, 1.0] {
+            let cost = expected_cost(16384, load_probability, SPLITS);
+            for a in &groups {
+                for b in &groups {
+                    let max_saving = cost.max_saving(&cost.summary(0, a), &cost.summary(0, b));
+                    assert!(cost.saving(a, b) <= max_saving);
+                }
+            }
+        }
     }
 }

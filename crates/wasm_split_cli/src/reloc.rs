@@ -5,11 +5,13 @@ use std::{
 };
 
 use eyre::{Result, anyhow, bail, ensure};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use tracing::{field, trace};
 use wasmparser::{
     CustomSectionReader, Data, DataKind, DataSectionReader, DefinedDataSymbol, ElementItems,
     ElementKind, Export, ExternalKind, KnownCustom, Linking, Payload, RelocAddendKind,
-    RelocationEntry, RelocationType, Segment, SymbolFlags, SymbolInfo,
+    RelocSectionReader, RelocationEntry, RelocationType, Segment, SymbolFlags, SymbolInfo,
+    SymbolInfoMap,
 };
 
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
         DataSegmentId, GlobalId, InputFuncId, InputModule, InputOffset, SectionId, TableId, TagId,
     },
     tracing_support::perf_span,
-    util::{find_subrange, shift_range, wasm_data_start, wasm_reloc_range},
+    util::{find_subrange, instrument_once, shift_range, wasm_data_start, wasm_reloc_range},
 };
 
 // An offset (index) into the bytes of the input module
@@ -29,17 +31,14 @@ pub type SymbolIndex = usize;
 pub struct RelocInfoParser<'a> {
     info: RelocInfo<'a>,
     has_linking_section: bool,
-    // We NEED this to be present to identify the table to fix-up
-    indirect_function_table: Option<TableId>,
+    // The largest sections are only parsed in `finish`, in parallel.
+    symbol_table: Option<SymbolInfoMap<'a>>,
+    reloc_sections: Vec<RelocSectionReader<'a>>,
 }
 
 impl<'a> RelocInfoParser<'a> {
     fn visit_linking(&mut self, subsection: Linking<'a>) -> Result<()> {
-        let perf_span = perf_span!(
-            "visit linking section",
-            kind = field::Empty,
-            symbol_count = field::Empty
-        );
+        let perf_span = perf_span!("visit linking section", kind = field::Empty);
         let _perf_span = perf_span.enter();
         match subsection {
             Linking::SegmentInfo(segments) => {
@@ -50,22 +49,8 @@ impl<'a> RelocInfoParser<'a> {
             }
             Linking::SymbolTable(map) => {
                 perf_span.record("kind", "symbol_table");
-                ensure!(self.info.symbols.is_empty(), "duplicate symbol table");
-                self.info.symbols = map.into_iter().collect::<Result<Vec<_>, _>>()?;
-                for sym in &self.info.symbols {
-                    #[allow(clippy::single_match)] // other special cases might follow
-                    match *sym {
-                        SymbolInfo::Table {
-                            name: Some("__indirect_function_table"),
-                            index,
-                            ..
-                        } => {
-                            self.indirect_function_table = Some(index as TableId);
-                        }
-                        _ => {}
-                    }
-                }
-                perf_span.record("symbol_count", self.info.symbols.len());
+                ensure!(self.symbol_table.is_none(), "duplicate symbol table");
+                self.symbol_table = Some(map);
             }
             _ => {}
         }
@@ -81,24 +66,7 @@ impl<'a> RelocInfoParser<'a> {
                 Ok(true)
             }
             KnownCustom::Reloc(reader) => {
-                let perf_span = perf_span!(
-                    "visit reloc section",
-                    index = reader.section_index(),
-                    reloc_count = field::Empty
-                );
-                let _perf_span = perf_span.enter();
-                let mut reloc_entries = reader
-                    .entries()
-                    .into_iter()
-                    .collect::<Result<Vec<_>, _>>()?;
-                // We need to slices of entries when we search for a specific offset
-                // We *might* be fine with assuming that the entries are already sorted, but a single pass to correct this
-                // doesn't cost a lot of performance.
-                reloc_entries.sort_unstable_by_key(|entry| entry.offset);
-                perf_span.record("reloc_count", reloc_entries.len());
-                self.info
-                    .relocs
-                    .insert(reader.section_index() as SectionIndex, reloc_entries);
+                self.reloc_sections.push(reader);
                 Ok(true)
             }
             _ => Ok(false),
@@ -158,21 +126,82 @@ impl<'a> RelocInfoParser<'a> {
         }
     }
     pub fn finish(self, module: &InputModule<'a>) -> Result<RelocInfo<'a>> {
-        let mut info = self.info;
-        info.data_symbols = get_data_symbols(&module.data_segments, &info.symbols)?;
-        if !self.has_linking_section {
+        let Self {
+            mut info,
+            has_linking_section,
+            symbol_table,
+            reloc_sections,
+        } = self;
+        if !has_linking_section {
             bail!(
                 "No linking section found. Make sure that your program is compiled with `-Clink-args=--emit-relocs`."
             );
         }
-        let Some(indirect_function_table) = self.indirect_function_table else {
-            bail!("No indirect function table found in the reloc data");
-        };
+        let (symbols, relocs) = rayon::join(
+            instrument_once(|| parse_symbol_table(symbol_table)),
+            instrument_once(|| parse_reloc_sections(reloc_sections)),
+        );
+        info.symbols = symbols?;
+        info.relocs = relocs?;
+        info.data_symbols = get_data_symbols(&module.data_segments, &info.symbols)?;
+        // We NEED this to be present to identify the table to fix-up
+        let indirect_function_table = find_indirect_function_table(&info.symbols)?;
         info.indirect_table = indirect_function_table;
         get_indirect_functions(&mut info, indirect_function_table, module)?;
         reconstruct_global_symbols(&mut info, module)?;
         Ok(info)
     }
+}
+
+fn parse_symbol_table(symbol_table: Option<SymbolInfoMap<'_>>) -> Result<Vec<SymbolInfo<'_>>> {
+    let perf_span = perf_span!("parse symbol table", symbol_count = field::Empty);
+    let _perf_span = perf_span.enter();
+    let symbols = symbol_table
+        .into_iter()
+        .flatten()
+        .collect::<Result<Vec<_>, _>>()?;
+    perf_span.record("symbol_count", symbols.len());
+    Ok(symbols)
+}
+
+fn parse_reloc_sections(
+    sections: Vec<RelocSectionReader<'_>>,
+) -> Result<HashMap<SectionIndex, Vec<RelocationEntry>>> {
+    let perf_span = perf_span!("parse reloc sections", section_count = sections.len());
+    let _perf_span = perf_span.enter();
+    sections
+        .into_par_iter()
+        .map(|reader| {
+            let mut reloc_entries = reader
+                .entries()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            // We need to slices of entries when we search for a specific offset
+            // We *might* be fine with assuming that the entries are already sorted, but a single pass to correct this
+            // doesn't cost a lot of performance.
+            reloc_entries.sort_unstable_by_key(|entry| entry.offset);
+            Ok((reader.section_index() as SectionIndex, reloc_entries))
+        })
+        .collect()
+}
+
+fn find_indirect_function_table(symbols: &[SymbolInfo<'_>]) -> Result<TableId> {
+    let mut tables = symbols.iter().filter_map(|symbol| match *symbol {
+        SymbolInfo::Table {
+            name: Some("__indirect_function_table"),
+            index,
+            ..
+        } => Some(index as TableId),
+        _ => None,
+    });
+    let Some(table) = tables.next() else {
+        bail!("No indirect function table found in the reloc data");
+    };
+    ensure!(
+        tables.next().is_none(),
+        "duplicate symbol for the indirect function table"
+    );
+    Ok(table)
 }
 
 fn get_indirect_functions(
@@ -530,7 +559,7 @@ impl RelocInfo<'_> {
     pub fn expand_relocation(&self, relocation: &RelocationEntry) -> Result<RelocDetails<'_>> {
         use wasmparser::RelocationType::*;
         let symbol_index = relocation.index as usize;
-        if symbol_index > self.symbols.len() {
+        if symbol_index >= self.symbols.len() {
             bail!("Found {relocation:?} with invalid symbol index?");
         }
         let symbol = &self.symbols[symbol_index];
@@ -946,4 +975,16 @@ fn encode_for_ty(
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_find_indirect_function_table() {
+    let table = |index| SymbolInfo::Table {
+        flags: SymbolFlags::empty(),
+        index,
+        name: Some("__indirect_function_table"),
+    };
+    assert_eq!(find_indirect_function_table(&[table(1)]).unwrap(), 1);
+    assert!(find_indirect_function_table(&[table(1), table(0)]).is_err());
 }

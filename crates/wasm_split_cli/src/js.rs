@@ -206,7 +206,7 @@ fn reexported_shared_symbols(
             if let DepNode::Function(_) | DepNode::DataSymbol(_) = dep {
                 return None;
             }
-            if !module.included_symbols.contains(dep) {
+            if !module.includes(dep) {
                 return None;
             }
             Some(emit_state.name_for(dep))
