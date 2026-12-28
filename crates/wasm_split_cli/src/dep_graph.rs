@@ -1,9 +1,7 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Debug,
-};
+use std::{collections::HashMap, fmt::Debug};
 
 use eyre::{Result, anyhow, bail, ensure};
+use fixedbitset::FixedBitSet;
 use tracing::field;
 use wasmparser::{FunctionBody, Operator, RelocationEntry};
 
@@ -169,7 +167,7 @@ impl DepGraph {
 
 pub struct Dependencies {
     pub graph: DepGraph,
-    pub stub_fns: HashSet<InputFuncId>,
+    pub stub_fns: FixedBitSet,
 }
 
 pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
@@ -235,7 +233,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
     let perf_span = perf_span!("stub function check", stub_count = field::Empty);
     let perf_guard = perf_span.enter();
     // See issue #29 for why we detect stub functions that aren't covered by reloc data
-    let mut stub_fns = HashSet::<InputFuncId>::new();
+    let mut stub_fns = FixedBitSet::new();
     let imported_fns_len = module.imported_funcs.len();
     let mut unexpected_ops: HashMap<String, (usize, InputFuncId)> = HashMap::new();
 
@@ -247,7 +245,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
 
         if let Some(targets) = validate_no_reloc_stub(&defined_func.body, idx, &mut unexpected_ops)?
         {
-            stub_fns.insert(idx);
+            stub_fns.grow_and_insert(idx);
             for target in targets {
                 deps.add_dep(DepNode::Function(idx), DepNode::Function(target))?;
             }
@@ -262,7 +260,7 @@ pub fn get_dependencies(module: &InputModule) -> Result<Dependencies> {
             );
         }
     }
-    perf_span.record("stub_count", stub_fns.len());
+    perf_span.record("stub_count", stub_fns.count_ones(..));
     perf_guard.exit();
 
     let perf_span = perf_span!("data dependencies");

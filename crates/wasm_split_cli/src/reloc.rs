@@ -5,6 +5,7 @@ use std::{
 };
 
 use eyre::{Result, anyhow, bail, ensure};
+use fixedbitset::FixedBitSet;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use tracing::{field, trace};
 use wasmparser::{
@@ -211,7 +212,7 @@ fn get_indirect_functions(
 ) -> Result<()> {
     let perf_span = perf_span!("collect indirect functions");
     let _perf_span = perf_span.enter();
-    let mut input_indirect_funcs = HashSet::new();
+    let mut input_indirect_funcs = FixedBitSet::new();
     for elems in &module.elements {
         let ElementKind::Active {
             table_index,
@@ -226,16 +227,17 @@ fn get_indirect_functions(
         let ElementItems::Functions(funcs) = &elems.items else {
             bail!("expected immediate function ids in the indirect function table");
         };
-        let funcs: Vec<u32> = funcs.clone().into_iter().collect::<Result<Vec<_>, _>>()?;
-        input_indirect_funcs.extend(funcs.into_iter().map(|f| f as usize));
+        for func in funcs.clone() {
+            input_indirect_funcs.grow_and_insert(func? as usize);
+        }
     }
 
-    let mut visible_functions = HashSet::new();
+    let mut visible_functions = FixedBitSet::new();
     for symbol in &this.symbols {
         let SymbolInfo::Func { index, flags, .. } = *symbol else {
             continue;
         };
-        if !input_indirect_funcs.contains(&(index as usize)) {
+        if !input_indirect_funcs.contains(index as usize) {
             continue;
         }
         let mut keep = flags.contains(SymbolFlags::NO_STRIP);
@@ -243,7 +245,7 @@ fn get_indirect_functions(
         if !keep {
             continue;
         }
-        visible_functions.insert(index as InputFuncId);
+        visible_functions.grow_and_insert(index as InputFuncId);
     }
 
     let mut referenced_indirects = visible_functions.clone();
@@ -264,7 +266,7 @@ fn get_indirect_functions(
         let SymbolInfo::Func { index, .. } = *symbol else {
             bail!("invalid TABLE_INDEX relocation expected");
         };
-        referenced_indirects.insert(index as InputFuncId);
+        referenced_indirects.grow_and_insert(index as InputFuncId);
     }
 
     this.visible_indirects = visible_functions;
@@ -424,8 +426,9 @@ pub struct RelocInfo<'a> {
 
     pub indirect_table: TableId,
     pub stack_pointer: GlobalId,
-    pub visible_indirects: HashSet<InputFuncId>,
-    pub referenced_indirects: HashSet<InputFuncId>,
+    // Sets of `InputFuncId`
+    pub visible_indirects: FixedBitSet,
+    pub referenced_indirects: FixedBitSet,
     // `#i -> #s` if Global #i contains the address of symbol #s
     pub symbol_as_global: HashMap<GlobalId, SymbolIndex>,
     pub split_marker_globals: HashSet<GlobalId>,

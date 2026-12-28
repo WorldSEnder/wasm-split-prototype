@@ -17,6 +17,7 @@ use crate::{
     util::wasm_data_start,
 };
 use eyre::{Context, Result, bail};
+use fixedbitset::FixedBitSet;
 use wasm_encoder::{ConstExpr, EntityType, ProducersField, ProducersSection, reencode::Reencode};
 use wasmparser::{Data, DataKind, ExternalKind, Operator, RelocationType, TypeRef};
 
@@ -27,7 +28,7 @@ pub(crate) struct EmitState<'a> {
     // info about shared usage
     indirect_functions: IndirectFunctionEmitInfo,
     shared_names: HashMap<DepNode, Cow<'a, str>>,
-    no_reloc_stubs: &'a HashSet<InputFuncId>,
+    no_reloc_stubs: &'a FixedBitSet,
     canary_import_name: &'a str,
     data_relocations: &'a DataEmitInfo,
 }
@@ -38,7 +39,7 @@ impl<'a> EmitState<'a> {
         module: &'a InputModule<'a>,
         program_info: &'a SplitProgramInfo,
         link_module: &'a str,
-        no_reloc_stubs: &'a HashSet<InputFuncId>,
+        no_reloc_stubs: &'a FixedBitSet,
     ) -> Result<Self> {
         let indirect_functions = IndirectFunctionEmitInfo::new(module, program_info)?;
 
@@ -188,7 +189,8 @@ impl<'a> EmitState<'a> {
 #[derive(Default)]
 struct IndirectFunctionEmitInfo {
     table_entries: Vec<InputFuncId>,
-    function_table_index: HashMap<InputFuncId, usize>,
+    /// Indexed by [`InputFuncId`], 0 for a function that is not in the table.
+    function_table_index: Vec<usize>,
     table_range_for_output_module: Vec<Range<usize>>,
 }
 
@@ -209,28 +211,32 @@ impl std::fmt::Debug for IndirectFunctionEmitInfo {
 
 impl IndirectFunctionEmitInfo {
     fn new(module: &InputModule, program_info: &SplitProgramInfo) -> Result<Self> {
-        let mut indirect_functions = module
+        let referenced = module
             .reloc_info
             .referenced_indirects
-            .iter()
-            .filter(|&&func| {
+            .ones()
+            .filter(|&func| {
                 program_info
                     .symbol_output_module
                     .get(DepNode::Function(func))
                     .is_some()
-            })
-            .cloned()
-            .collect::<HashSet<_>>();
-        indirect_functions.extend(program_info.shared_deps.iter().filter_map(|dep| match dep {
-            DepNode::Function(f) => Some(f),
-            _ => None,
-        }));
+            });
+        let shared = program_info
+            .shared_deps
+            .iter()
+            .filter_map(|dep| match *dep {
+                DepNode::Function(f) => Some(f),
+                _ => None,
+            });
+        let function_count = module.imported_funcs.len() + module.defined_funcs.len();
+        let mut indirect_functions = FixedBitSet::with_capacity(function_count);
+        indirect_functions.extend(referenced.chain(shared));
 
         // Remove all split point imports. These are placeholders. Any
         // references to these functions will be replaced by a reference to the
         // corresponding `SplitPoint::export_func`.
         for split_point in program_info.split_points.iter() {
-            indirect_functions.remove(&split_point.import_func);
+            indirect_functions.remove(split_point.import_func);
         }
 
         let module_for_func = |func_id| {
@@ -240,14 +246,13 @@ impl IndirectFunctionEmitInfo {
                 .unwrap_or_else(|| panic!("No module for indirect function {func_id}"))
         };
 
-        let mut table_entries: Vec<_> = indirect_functions.into_iter().collect();
+        let mut table_entries: Vec<_> = indirect_functions.ones().collect();
         // all keys are unique, hence this sort is actually stable
         table_entries.sort_unstable_by_key(|&func_id| (module_for_func(func_id), func_id));
-        let function_table_index: HashMap<_, _> = table_entries
-            .iter()
-            .enumerate()
-            .map(|(i, func_id)| (*func_id, i + 1))
-            .collect();
+        let mut function_table_index = vec![0; function_count];
+        for (i, &func_id) in table_entries.iter().enumerate() {
+            function_table_index[func_id] = i + 1;
+        }
         let end_table_index = table_entries.len() + 1;
 
         let mut func_it = table_entries.iter().enumerate().peekable();
@@ -357,18 +362,12 @@ impl RelocTarget for ModuleEmitState<'_> {
                 Ok(address)
             }
             RelocDetails::TableIndex(details) => {
-                let input_func_id = details.index;
-                let index = self
-                    .emit_state
-                    .indirect_functions
-                    .function_table_index
-                    .get(&input_func_id);
+                let index = self.emit_state.indirect_functions.function_table_index[details.index];
                 // in some cases, we fallback to emitting the whole module's data in the main module
                 // in these cases, some data symbols reference functions that we found to be unreachable
                 // these do not get an index in the emitted function table. We rewrite them to the
                 // index 0, which will trap when executed.
                 // no other relocations are expected against data segments.
-                let index = index.cloned().unwrap_or(0);
                 // TODO: we could assert that we are indeed relocating a data segment here.
                 // an improved analysis of data segments could perhaps avoid this case entirely
                 // and restore the assertion that the referenced function is reachable.
@@ -471,7 +470,7 @@ impl<'a> ModuleEmitState<'a> {
                     dep_to_local_index.insert(dep, local_func);
                 }
                 if (is_import && program_info.shared_deps.contains(&dep))
-                    || program_info.needs_shim_in_main.contains(&input_func)
+                    || program_info.needs_shim_in_main.contains(input_func)
                 {
                     let local_func = num_func_imports + defined_functions.len();
                     defined_functions.push(OutputFunction::LocalShim {
@@ -962,7 +961,7 @@ impl<'a> ModuleEmitState<'a> {
         for output_func in self.defined_functions.iter() {
             match *output_func {
                 OutputFunction::DefinedFromInput { input_func_id, .. }
-                    if self.emit_state.no_reloc_stubs.contains(&input_func_id) =>
+                    if self.emit_state.no_reloc_stubs.contains(input_func_id) =>
                 {
                     let body = self.input_module.defined_funcs
                         [input_func_id - self.input_module.imported_funcs.len()]
@@ -997,14 +996,14 @@ impl<'a> ModuleEmitState<'a> {
                     self.function_offset_hint.insert(local_index, func_offset);
                 }
                 OutputFunction::IndirectCallShim { input_func_id, .. } => {
-                    let indirect_index = self
-                        .emit_state
-                        .indirect_functions
-                        .function_table_index
-                        .get(&input_func_id)
-                        .unwrap();
+                    let indirect_index =
+                        self.emit_state.indirect_functions.function_table_index[input_func_id];
+                    assert_ne!(
+                        indirect_index, 0,
+                        "a shared function should be in the table"
+                    );
                     let function = self.generate_indirect_shim(
-                        *indirect_index,
+                        indirect_index,
                         self.input_module.func_type_id(input_func_id),
                     );
                     section.function(&function);
